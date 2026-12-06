@@ -1090,6 +1090,74 @@ TEST(TableOperations, TableAsParameter)
     EXPECT_EQ(script.Integer(), 6);
 }
 
+TEST(TableOperations, TablePushPop)
+{
+    Result script = run("ver2/test_tables.gs", "test_TablePushPop");
+    EXPECT_EQ(script.Text(), "test1");
+}
+
+TEST(TableOperations, TablePushSize)
+{
+    Result script = run("ver2/test_tables.gs", "test_TablePushSize");
+    EXPECT_EQ(script.Integer(), 2);
+}
+
+TEST(TableOperations, TablePushThenPopOrder)
+{
+    Result script = run("ver2/test_tables.gs", "test_TablePushThenPopOrder");
+    EXPECT_EQ(script.Text(), "second");
+}
+
+TEST(TableOperations, TableEmptySize)
+{
+    Result script = run("ver2/test_tables.gs", "test_TableEmptySize");
+    EXPECT_EQ(script.Integer(), 0);
+}
+
+TEST(TableOperations, PopEmptyTableIsError)
+{
+    sme::Engine engine;
+    ASSERT_FALSE(engine.LoadSource(R"(
+        func main() {
+            selections = {};
+            return selections.pop();
+        }
+    )"));
+    auto result = engine.Call("main");
+    ASSERT_TRUE(result.error);
+    EXPECT_EQ(result.error->Code(), sme::error::Code::VM_TABLE_POP_EMPTY);
+}
+
+TEST(TableOperations, UnknownTableMethodIsError)
+{
+    sme::Engine engine;
+    ASSERT_FALSE(engine.LoadSource(R"(
+        func main() {
+            selections = {};
+            selections.clear();
+            return 1;
+        }
+    )"));
+    auto result = engine.Call("main");
+    ASSERT_TRUE(result.error);
+    EXPECT_EQ(result.error->Code(), sme::error::Code::VM_TABLE_UNKNOWN_METHOD);
+}
+
+TEST(TableOperations, PushSelfIsCyclic)
+{
+    sme::Engine engine;
+    ASSERT_FALSE(engine.LoadSource(R"(
+        func main() {
+            selections = {};
+            selections.push(selections);
+            return 1;
+        }
+    )"));
+    auto result = engine.Call("main");
+    ASSERT_TRUE(result.error);
+    EXPECT_EQ(result.error->Code(), sme::error::Code::VM_CYCLIC_TABLE_OWNERSHIP);
+}
+
 TEST(StringOperations, StringConcatenation)
 {
     Result script = run("ver2/test_strings.gs", "test_StringConcatenation");

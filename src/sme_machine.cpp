@@ -591,6 +591,46 @@ float castStringToFloat(const std::string& text, const std::string& format) {
 
 }  // анонимное пространство имён
 
+error::Result<Value> Machine::CallTableMethod(const TableHandle& table, std::string_view name, Arguments args)
+{
+    auto fail = [&](error::Code code, std::string message) -> error::Result<Value> {
+        _state.RecordRuntimeError(code, std::move(message));
+        return {Value::Null(), _state.GetRuntimeError()};
+    };
+    if (!table) {
+        return fail(error::Code::VM_VALUE_HAS_NO_PROPERTIES, "value has no properties");
+    }
+    if (name == "push") {
+        if (args.size() != 1) {
+            return fail(error::Code::FUNCTION_ARGUMENTS, "push expects 1 argument");
+        }
+        Value incoming = args[0];
+        if (createsCycle(incoming, table)) {
+            return fail(error::Code::VM_CYCLIC_TABLE_OWNERSHIP, "cyclic table ownership is not supported");
+        }
+        table->push_back(std::move(incoming));
+        return error::Result<Value>{Value::Integer(static_cast<int>(table->size()))};
+    }
+    if (name == "pop") {
+        if (!args.empty()) {
+            return fail(error::Code::FUNCTION_ARGUMENTS, "pop expects 0 arguments");
+        }
+        if (table->empty()) {
+            return fail(error::Code::VM_TABLE_POP_EMPTY, "pop from empty table");
+        }
+        Value result = std::move(table->back());
+        table->pop_back();
+        return error::Result<Value>{std::move(result)};
+    }
+    if (name == "size") {
+        if (!args.empty()) {
+            return fail(error::Code::FUNCTION_ARGUMENTS, "size expects 0 arguments");
+        }
+        return error::Result<Value>{Value::Integer(static_cast<int>(table->size()))};
+    }
+    return fail(error::Code::VM_TABLE_UNKNOWN_METHOD, "unknown table method '" + std::string(name) + "'");
+}
+
 // Один шаг — одна инструкция верхнего кадра. bump двигает ip того кадра,
 // который сейчас сверху: после Call сверху уже другой кадр, поэтому ip
 // вызывающего увеличивают до push. write пишет в текущий верхний кадр.
@@ -955,6 +995,17 @@ error::Result<std::optional<Value>> Machine::Execute() {
             const std::string_view name = _state.ConstantString(chunk, ins.op == Op::SetProp ? ins.b : ins.c);
             if (_state.hasRuntimeError) return pendingError();
             Value object = fastReg(frame, ins.op == Op::SetProp ? ins.a : ins.b);
+            if (ins.op == Op::CallMethod && object.IsTable()) {
+                //Методы для таблиц push pop
+                const Arguments args(frame.regs.data() + ins.d, ins.e);
+                auto tableCall = CallTableMethod(std::get<TableHandle>(object), name, args);
+                if (tableCall.error) {
+                    return pendingError();
+                }
+                bump();
+                write(ins.a, std::move(static_cast<Value&>(tableCall)));
+                break;
+            }
             if (!object.IsObject()) return failure(error::Code::VM_VALUE_HAS_NO_PROPERTIES, "value has no properties");
             IScriptObject* target = std::get<Handle>(object).get();
             if (ins.op == Op::GetProp) {

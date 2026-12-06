@@ -68,3 +68,34 @@ func test_TableAsParameter()
     mytable = {1, 2, 3};
     return process_table(mytable);
 }
+
+func test_TablePushPop()
+{
+    selections = {};
+    selections.push("test1");
+    v = selections.pop();
+    return v;
+}
+
+func test_TablePushSize()
+{
+    selections = {};
+    selections.push("a");
+    selections.push("b");
+    return selections.size();
+}
+
+func test_TableEmptySize()
+{
+    selections = {};
+    return selections.size();
+}
+
+func test_TablePushThenPopOrder()
+{
+    selections = {};
+    selections.push("first");
+    selections.push("second");
+    v = selections.pop();
+    return v;
+}

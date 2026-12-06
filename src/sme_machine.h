@@ -32,6 +32,7 @@ private:
     Value Unary(Op op, const Value& value);
     bool Equals(const Value& lhs, const Value& rhs);
     int Compare(const Value& lhs, const Value& rhs);
+    error::Result<Value> CallTableMethod(const TableHandle& table, std::string_view name, Arguments args);
 
     Engine& _engine;
     State& _state;
