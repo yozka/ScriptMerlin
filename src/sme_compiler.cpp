@@ -7,7 +7,10 @@
 // значения в регистры. Временные регистры живут один оператор: watermark
 // откатывается, а слоты перед оператором обнуляются.
 
+#include <algorithm>
+#include <memory>
 #include <unordered_map>
+#include <unordered_set>
 #include <optional>
 #include <utility>
 
@@ -39,6 +42,7 @@ public:
         if (_failed) return std::nullopt;
         _watermark = static_cast<uint16_t>(_locals.size());
         _regCount = _watermark;
+        InitTypedLocals();
         CompileBody(_function.body);
         if (_failed) return std::nullopt;
         FinishLabels();
@@ -69,6 +73,8 @@ private:
     error::Error::Opt& _error;
     bool _failed = false;
     std::unordered_map<std::string, uint16_t> _locals;
+    std::vector<const Stmt*> _typedLocals;       // int n; без значения
+    std::unordered_set<std::string> _addressed;  // имена, у которых где-то в функции берут адрес
     std::unordered_map<std::string, uint16_t> _labels;
     std::unordered_map<std::string, std::vector<uint16_t>> _pendingGotos;
     std::vector<Instruction> _code;
@@ -118,6 +124,9 @@ private:
             expr.kids[0]->kind == Expr::Kind::Name) {
             Note(expr.kids[0]->text, expr.line);
         }
+        if (expr.kind == Expr::Kind::Addr && expr.kids[0]->kind == Expr::Kind::Name) {
+            _addressed.insert(expr.kids[0]->text);
+        }
         for (const auto& kid : expr.kids) {
             if (kid) {
                 CollectExpr(*kid);
@@ -131,6 +140,7 @@ private:
         if (_error) return;
         if (stmt.kind == Stmt::Kind::Var) {
             Declare(stmt.name, stmt.line);
+            if (!stmt.expr) _typedLocals.push_back(&stmt);
         }
         if (stmt.kind == Stmt::Kind::For && !_locals.contains(stmt.name) &&
             !_env.globals.contains(stmt.name) && !_env.constants.contains(stmt.name)) {
@@ -141,6 +151,29 @@ private:
         if (stmt.expr3) CollectExpr(*stmt.expr3);
         for (const auto& child : stmt.body) Collect(*child);
         for (const auto& child : stmt.elseBody) Collect(*child);
+    }
+
+    // int n; без значения начинается с 0, str s; — с пустой строки, как глобал того же типа.
+    // Значение даётся один раз при входе в функцию. Объявление внутри цикла переменную
+    // не обнуляет: блоки не создают область видимости.
+    void InitTypedLocals() {
+        for (const Stmt* stmt : _typedLocals) {
+            const uint16_t local = _locals.find(stmt->name)->second;
+            Constant initial;
+            switch (stmt->type) {
+            case GlobalKind::Int: initial = int{0}; break;
+            case GlobalKind::Float: initial = 0.f; break;
+            case GlobalKind::Str: initial = std::string{}; break;
+            case GlobalKind::Ptr: initial = nullptr; break;
+            case GlobalKind::Tab:
+                Emit(Op::MakeTable, local, local, 0, 0, 0, stmt->line);
+                continue;
+            case GlobalKind::Dynamic:
+            case GlobalKind::Ref:
+                continue; // остаётся null
+            }
+            Emit(Op::LoadConst, local, AddConst(std::move(initial)), 0, 0, 0, stmt->line);
+        }
     }
 
     uint16_t AllocTemp() {
@@ -243,18 +276,9 @@ private:
         case Expr::Kind::PostDec:
             return CompileUpdate(expr, -1);
         case Expr::Kind::NewObj: {
-            std::vector<uint16_t> args;
-            args.reserve(expr.kids.size());
-            for (const auto& arg : expr.kids) {
-                args.push_back(CompileExpr(*arg));
-            }
-            uint16_t base = _watermark;
-            for (uint16_t arg : args) {
-                uint16_t slot = AllocTemp();
-                Emit(Op::Copy, slot, arg, 0, 0, 0, expr.line);
-            }
-            uint16_t dest = AllocTemp();
-            Emit(Op::NewObj, dest, AddConst(expr.text), base, static_cast<uint16_t>(args.size()), 0, expr.line);
+            const uint16_t base = CompileSequence(expr.kids, 0, expr.line);
+            const uint16_t dest = AllocTemp();
+            Emit(Op::NewObj, dest, AddConst(expr.text), base, static_cast<uint16_t>(expr.kids.size()), 0, expr.line);
             return dest;
         }
         case Expr::Kind::Query:
@@ -313,6 +337,65 @@ private:
         return dest;
     }
 
+    bool IsLocal(const std::string& name, uint16_t reg) const {
+        const auto it = _locals.find(name);
+        return it != _locals.end() && it->second == reg;
+    }
+
+    // Изменит ли выражение локал: записью в него самого или через ссылку на него. Ссылку &x
+    // мог взять любой код функции, поэтому при взятом адресе подозрителен каждый вызов хоста и скрипта.
+    bool MayChange(const Expr& expr, uint16_t local) const {
+        const bool addressed = std::any_of(_addressed.begin(), _addressed.end(),
+            [&](const std::string& name) { return IsLocal(name, local); });
+        return MayChange(expr, local, addressed);
+    }
+
+    bool MayChange(const Expr& expr, uint16_t local, bool addressed) const {
+        switch (expr.kind) {
+        case Expr::Kind::Assign:
+        case Expr::Kind::Modify:
+        case Expr::Kind::PostInc:
+        case Expr::Kind::PostDec: {
+            const Expr* target = expr.kids[0].get();
+            if (target->kind == Expr::Kind::CharIndex) target = target->kids[0].get(); // s[[i]] = c меняет s
+            if (target->kind == Expr::Kind::Name ? IsLocal(target->text, local) : addressed) return true;
+            break;
+        }
+        case Expr::Kind::Call:
+        case Expr::Kind::NewObj:
+        case Expr::Kind::Member:
+            if (addressed) return true;
+            break;
+        default:
+            break;
+        }
+        return std::any_of(expr.kids.begin(), expr.kids.end(),
+            [&](const auto& kid) { return kid && MayChange(*kid, local, addressed); });
+    }
+
+    // Локал читается прямо из своего регистра. Если следующий операнд может его изменить,
+    // значение надо скопировать сейчас, иначе в i + i++ слева окажется уже новое i.
+    uint16_t Keep(uint16_t reg, const Expr& next, int line) {
+        if (reg >= _locals.size() || !MayChange(next, reg)) return reg;
+        const uint16_t copy = AllocTemp();
+        Emit(Op::Copy, copy, reg, 0, 0, 0, line);
+        return copy;
+    }
+
+    // Значения в регистрах подряд: аргументы вызова, элементы таблицы. Каждое копируется сразу
+    // после вычисления, чтобы следующее не успело его изменить: pair(i, i++).
+    uint16_t CompileSequence(const std::vector<std::unique_ptr<Expr>>& kids, size_t first, int line) {
+        const uint16_t base = _watermark;
+        for (size_t i = first; i < kids.size(); ++i) AllocTemp();
+        const uint16_t end = _watermark;
+        for (size_t i = first; i < kids.size() && !_failed; ++i) {
+            const uint16_t value = CompileExpr(*kids[i]);
+            Emit(Op::Copy, static_cast<uint16_t>(base + (i - first)), value, 0, 0, 0, line);
+            _watermark = end; // временные регистры этого значения больше не нужны
+        }
+        return base;
+    }
+
     uint16_t CompileUnary(const Expr& expr) {
         uint16_t value = CompileExpr(*expr.kids[0]);
         uint16_t dest = AllocTemp();
@@ -334,8 +417,8 @@ private:
             Emit(Op::BinaryImm, dest, lhs, static_cast<uint16_t>(BinaryOp(expr.binary)), static_cast<uint16_t>(static_cast<int16_t>(right.intValue)), 0, expr.line);
             return dest;
         }
-        uint16_t lhs = CompileExpr(*expr.kids[0]);
-        uint16_t rhs = CompileExpr(*expr.kids[1]);
+        uint16_t lhs = Keep(CompileExpr(*expr.kids[0]), right, expr.line);
+        uint16_t rhs = CompileExpr(right);
         uint16_t dest = AllocTemp();
         Emit(BinaryOp(expr.binary), dest, lhs, rhs, 0, 0, expr.line);
         return dest;
@@ -343,7 +426,7 @@ private:
 
     // Оба операнда вычисляются всегда. Короткой схемы &&/|| нет: это зафиксировано тестами.
     uint16_t CompileLogic(const Expr& expr) {
-        uint16_t lhs = CompileExpr(*expr.kids[0]);
+        uint16_t lhs = Keep(CompileExpr(*expr.kids[0]), *expr.kids[1], expr.line);
         uint16_t rhs = CompileExpr(*expr.kids[1]);
         uint16_t dest = AllocTemp();
         Op op = expr.binary == BinaryOp::And ? Op::LogicAnd : Op::LogicOr;
@@ -351,26 +434,34 @@ private:
         return dest;
     }
 
-    // var(индекс) обрабатывается до копирования аргументов: RefGlobal читает
-    // регистр с индексом глобала, а не слот вызова.
+    // var(индекс) и касты вида int(x) — не вызовы: они читают регистр со значением, а не слот вызова.
     uint16_t CompileCall(const Expr& expr) {
         const Expr& callee = *expr.kids[0];
-        std::vector<uint16_t> args;
-        for (size_t i = 1; i < expr.kids.size(); ++i) {
-            args.push_back(CompileExpr(*expr.kids[i]));
+        const size_t count = expr.kids.size() - 1;
+        if (callee.kind == Expr::Kind::Name && count == 1) {
+            if (callee.text == "var") {
+                uint16_t index = CompileExpr(*expr.kids[1]);
+                uint16_t dest = AllocTemp();
+                Emit(Op::RefGlobal, dest, index, 0, 0, 0, expr.line);
+                return dest;
+            }
+            // Если приложение само зарегистрировало int или float, вызывается его функция.
+            if ((callee.text == "int" || callee.text == "float") && !_env.natives.contains(callee.text)) {
+                uint16_t value = CompileExpr(*expr.kids[1]);
+                uint16_t dest = AllocTemp();
+                EmitCast(dest, value, callee.text, {}, expr.line);
+                return dest;
+            }
         }
-        if (callee.kind == Expr::Kind::Name && callee.text == "var" && args.size() == 1) {
-            uint16_t dest = AllocTemp();
-            Emit(Op::RefGlobal, dest, args[0], 0, 0, 0, expr.line);
-            return dest;
+        // Объект метода вычисляется раньше аргументов: a().run(b()).
+        uint16_t object = 0;
+        if (callee.kind == Expr::Kind::Member) {
+            object = CompileExpr(*callee.kids[0]);
+            for (size_t i = 1; i < expr.kids.size(); ++i) object = Keep(object, *expr.kids[i], expr.line);
         }
-        uint16_t base = _watermark;
-        for (uint16_t arg : args) {
-            uint16_t slot = AllocTemp();
-            Emit(Op::Copy, slot, arg, 0, 0, 0, expr.line);
-        }
+        uint16_t base = CompileSequence(expr.kids, 1, expr.line);
         uint16_t dest = AllocTemp();
-        uint16_t argc = static_cast<uint16_t>(args.size());
+        uint16_t argc = static_cast<uint16_t>(count);
         if (callee.kind == Expr::Kind::Name) {
             if (auto function = _functions.find(callee.text); function != _functions.end()) {
                 Emit(Op::Call, dest, function->second, base, argc, 0, expr.line);
@@ -384,7 +475,6 @@ private:
             return dest;
         }
         if (callee.kind == Expr::Kind::Member) {
-            uint16_t object = CompileExpr(*callee.kids[0]);
             uint16_t name = AddConst(callee.text);
             Emit(Op::CallMethod, dest, object, name, base, argc, expr.line);
             return dest;
@@ -394,7 +484,7 @@ private:
     }
 
     uint16_t CompileIndex(const Expr& expr) {
-        uint16_t object = CompileExpr(*expr.kids[0]);
+        uint16_t object = Keep(CompileExpr(*expr.kids[0]), *expr.kids[1], expr.line);
         uint16_t index = CompileExpr(*expr.kids[1]);
         uint16_t dest = AllocTemp();
         Emit(expr.kind == Expr::Kind::CharIndex ? Op::GetChar : Op::GetIndex, dest, object, index, 0, 0, expr.line);
@@ -409,18 +499,9 @@ private:
     }
 
     uint16_t CompileList(const Expr& expr) {
-        std::vector<uint16_t> items;
-        items.reserve(expr.kids.size());
-        for (const auto& kid : expr.kids) {
-            items.push_back(CompileExpr(*kid));
-        }
-        uint16_t base = _watermark;
-        for (uint16_t item : items) {
-            uint16_t slot = AllocTemp();
-            Emit(Op::Copy, slot, item, 0, 0, 0, expr.line);
-        }
+        uint16_t base = CompileSequence(expr.kids, 0, expr.line);
         uint16_t dest = AllocTemp();
-        Emit(Op::MakeTable, dest, base, static_cast<uint16_t>(items.size()), 0, 0, expr.line);
+        Emit(Op::MakeTable, dest, base, static_cast<uint16_t>(expr.kids.size()), 0, 0, expr.line);
         return dest;
     }
 
@@ -432,8 +513,8 @@ private:
             if (local != _locals.end()) {
                 const uint16_t dest = local->second;
                 if (valueExpr.kind == Expr::Kind::Binary) {
-                    const uint16_t lhs = CompileExpr(*valueExpr.kids[0]);
                     const Expr& right = *valueExpr.kids[1];
+                    const uint16_t lhs = Keep(CompileExpr(*valueExpr.kids[0]), right, expr.line);
                     if (valueExpr.binary == BinaryOp::And || valueExpr.binary == BinaryOp::Or) {
                         const uint16_t rhs = CompileExpr(right);
                         const Op op = valueExpr.binary == BinaryOp::And ? Op::LogicAnd : Op::LogicOr;
@@ -459,13 +540,7 @@ private:
                 }
                 if (valueExpr.kind == Expr::Kind::Cast) {
                     const uint16_t value = CompileExpr(*valueExpr.kids[0]);
-                    uint16_t kind = 2;
-                    if (valueExpr.text == "int") kind = 0;
-                    else if (valueExpr.text == "float") kind = 1;
-                    const uint16_t format = valueExpr.format.empty()
-                        ? static_cast<uint16_t>(65535)
-                        : AddConst(valueExpr.format);
-                    Emit(Op::Cast, dest, value, kind, format, 0, expr.line);
+                    EmitCast(dest, value, valueExpr.text, valueExpr.format, expr.line);
                     return dest;
                 }
             }
@@ -479,7 +554,42 @@ private:
         enum class Kind { Local, Global, Index, Char, Prop, Ref } kind = Kind::Local;
         uint16_t primary = 0;
         uint16_t secondary = 0;
+        // У Char: где лежит сама строка, если не в локале. Символ меняется в её копии,
+        // и копию надо вернуть на место, иначе g[[0]] = 'X' ничего не изменит.
+        std::unique_ptr<Place> owner = nullptr;
     };
+
+    // Нужно ли возвращать строку туда, откуда её прочитали. Локал меняется прямо в своём
+    // регистре, а *p делит буфер с оригиналом.
+    bool NeedsWriteBack(const Expr& text) const {
+        if (text.kind == Expr::Kind::Name) {
+            return !_locals.contains(text.text) &&
+                (_env.globals.contains(text.text) || _env.constants.contains(text.text));
+        }
+        return text.kind == Expr::Kind::Index || text.kind == Expr::Kind::Member;
+    }
+
+    // Адрес должен дожить до записи, даже если next меняет локалы: t[i] += i++.
+    // Сами локал и глобал сюда не входят: это цель записи, а не прочитанное значение.
+    void KeepPlace(Place& place, const Expr& next, int line) {
+        switch (place.kind) {
+        case Place::Kind::Local:
+        case Place::Kind::Global:
+            return;
+        case Place::Kind::Index:
+            place.primary = Keep(place.primary, next, line);
+            place.secondary = Keep(place.secondary, next, line);
+            return;
+        case Place::Kind::Char:
+            place.secondary = Keep(place.secondary, next, line);
+            if (place.owner) KeepPlace(*place.owner, next, line);
+            return;
+        case Place::Kind::Prop:
+        case Place::Kind::Ref:
+            place.primary = Keep(place.primary, next, line);
+            return;
+        }
+    }
 
     // Адрес цели присваивания вычисляется один раз. Иначе obj.prop += 1
     // дважды вызвал бы выражение объекта, и чтение с записью могли разъехаться.
@@ -500,10 +610,22 @@ private:
                 "unknown variable '" + target.text + "'", target.line);
             return {};
         }
-        if (target.kind == Expr::Kind::Index || target.kind == Expr::Kind::CharIndex) {
+        if (target.kind == Expr::Kind::Index) {
             Place place;
-            place.kind = target.kind == Expr::Kind::CharIndex ? Place::Kind::Char : Place::Kind::Index;
-            place.primary = CompileExpr(*target.kids[0]);
+            place.kind = Place::Kind::Index;
+            place.primary = Keep(CompileExpr(*target.kids[0]), *target.kids[1], target.line);
+            place.secondary = CompileExpr(*target.kids[1]);
+            return place;
+        }
+        if (target.kind == Expr::Kind::CharIndex) {
+            Place place;
+            place.kind = Place::Kind::Char;
+            if (NeedsWriteBack(*target.kids[0])) {
+                place.owner = std::make_unique<Place>(PlaceOf(*target.kids[0], invalid));
+                KeepPlace(*place.owner, *target.kids[1], target.line);
+            } else {
+                place.primary = CompileExpr(*target.kids[0]);
+            }
             place.secondary = CompileExpr(*target.kids[1]);
             return place;
         }
@@ -531,8 +653,9 @@ private:
         }
         case Place::Kind::Index:
         case Place::Kind::Char: {
+            const uint16_t object = place.owner ? LoadPlace(*place.owner, line) : place.primary;
             uint16_t dest = AllocTemp();
-            Emit(place.kind == Place::Kind::Char ? Op::GetChar : Op::GetIndex, dest, place.primary, place.secondary, 0, 0, line);
+            Emit(place.kind == Place::Kind::Char ? Op::GetChar : Op::GetIndex, dest, object, place.secondary, 0, 0, line);
             return dest;
         }
         case Place::Kind::Prop: {
@@ -561,9 +684,13 @@ private:
         case Place::Kind::Index:
             Emit(Op::SetIndex, place.primary, place.secondary, value, 0, 0, line);
             return;
-        case Place::Kind::Char:
-            Emit(Op::SetChar, place.primary, place.secondary, value, 0, 0, line);
+        case Place::Kind::Char: {
+            // Строка читается заново: правая часть s[[0]] += f() могла её изменить.
+            const uint16_t text = place.owner ? LoadPlace(*place.owner, line) : place.primary;
+            Emit(Op::SetChar, text, place.secondary, value, 0, 0, line);
+            if (place.owner) StorePlace(*place.owner, text, line);
             return;
+        }
         case Place::Kind::Prop:
             Emit(Op::SetProp, place.primary, place.secondary, value, 0, 0, line);
             return;
@@ -588,7 +715,8 @@ private:
                  static_cast<uint16_t>(static_cast<int16_t>(right.intValue)), 0, expr.line);
             return place.primary;
         }
-        uint16_t current = LoadPlace(place, expr.line);
+        KeepPlace(place, right, expr.line);
+        uint16_t current = Keep(LoadPlace(place, expr.line), right, expr.line);
         uint16_t rhs = CompileExpr(right);
         uint16_t dest = AllocTemp();
         Emit(BinaryOp(expr.binary), dest, current, rhs, 0, 0, expr.line);
@@ -637,8 +765,8 @@ private:
             const Op op = BinaryOp(expr.binary);
             if (op == Op::CmpEq || op == Op::CmpNe || op == Op::CmpLt ||
                 op == Op::CmpLe || op == Op::CmpGt || op == Op::CmpGe) {
-                const uint16_t lhs = CompileExpr(*expr.kids[0]);
                 const Expr& right = *expr.kids[1];
+                const uint16_t lhs = Keep(CompileExpr(*expr.kids[0]), right, line);
                 if (right.kind == Expr::Kind::Int &&
                     right.intValue >= -32768 && right.intValue <= 32767) {
                     return Emit(Op::JumpIfCmpImmFalse, lhs, 0,
@@ -661,21 +789,25 @@ private:
         else _code[jump].b = target;
     }
 
+    void EmitCast(uint16_t dest, uint16_t value, const std::string& type, const std::string& format, int line) {
+        uint16_t kind = 2;
+        if (type == "int") kind = 0;
+        else if (type == "float") kind = 1;
+        const uint16_t constant = format.empty() ? static_cast<uint16_t>(65535) : AddConst(format);
+        Emit(Op::Cast, dest, value, kind, constant, 0, line);
+    }
+
     uint16_t CompileCast(const Expr& expr) {
         uint16_t value = CompileExpr(*expr.kids[0]);
         uint16_t dest = AllocTemp();
-        uint16_t kind = 2;
-        if (expr.text == "int") kind = 0;
-        else if (expr.text == "float") kind = 1;
-        uint16_t format = expr.format.empty() ? static_cast<uint16_t>(65535) : AddConst(expr.format);
-        Emit(Op::Cast, dest, value, kind, format, 0, expr.line);
+        EmitCast(dest, value, expr.text, expr.format, expr.line);
         return dest;
     }
 
     uint16_t CompileAddr(const Expr& expr) {
         const Expr& target = *expr.kids[0];
         if (target.kind == Expr::Kind::Index) {
-            uint16_t object = CompileExpr(*target.kids[0]);
+            uint16_t object = Keep(CompileExpr(*target.kids[0]), *target.kids[1], expr.line);
             uint16_t index = CompileExpr(*target.kids[1]);
             uint16_t dest = AllocTemp();
             Emit(Op::MakeRefIndex, dest, object, index, 0, 0, expr.line);
@@ -892,7 +1024,9 @@ private:
         else Emit(Op::Move, index, start, 0, 0, 0, stmt.line);
         uint16_t endSource = CompileExpr(*stmt.expr2);
         uint16_t end = AllocTemp();
-        Emit(Op::Move, end, endSource, 0, 0, 0, stmt.line);
+        // Copy, а не Move: null вместо предела — это ошибка, а Move оставил бы в регистре
+        // результат прежних вычислений, и цикл прошёл бы до него.
+        Emit(Op::Copy, end, endSource, 0, 0, 0, stmt.line);
         uint16_t one = 0;
         if (isGlobal) {
             one = AllocTemp();

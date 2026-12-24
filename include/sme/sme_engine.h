@@ -93,7 +93,8 @@ namespace sme
 		// Недостающие аргументы приходят как null, лишние отбрасываются — как при
 		// вызове скрипт→скрипт. Result содержит значение или первую runtime-ошибку.
 		error::Result<Value> Call(std::string_view function, Arguments args = {});
-		// Верхний кадр стоит сразу за stop. Вложенный call чужую паузу не снимает.
+		// Скрипт стоит на stop и ждёт Resume. Вызовы хоста во время паузы её не снимают.
+		// Сам stop внутри вложенного вызова (скрипт → натив → Call) — ошибка выполнения.
 		bool IsStopped() const;
 		error::Result<Value> Resume();
 		Value GlobalAt(size_t index) const;

@@ -27,7 +27,7 @@ void sme::library::InstallMath(Engine& engine)
 			}
 			return Value::Integer(std::abs(*integerValue));
 		}
-		return Value::Float(args[0].ToFloat());
+		return Value::Float(std::fabs(args[0].ToFloat()));
 	});
 	
 	

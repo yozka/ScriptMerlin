@@ -42,7 +42,7 @@ void sme::library::InstallGS(Engine& engine)
 			engine.RuntimeError(error::Code::FUNCTION_ARGUMENTS, "gs_sgn expects 1 argument");
 			return Value::Null();
 		}
-		const int value = args[0].ToInteger();
+		const float value = args[0].ToFloat();
 		if (value > 0) return Value::Integer(1);
 		if (value < 0) return Value::Integer(-1);
 		return Value::Integer(0);
@@ -62,7 +62,7 @@ void sme::library::InstallGS(Engine& engine)
 			}
 			return Value::Integer(std::abs(*integerValue));
 		}
-		return Value::Float(args[0].ToFloat());
+		return Value::Float(std::fabs(args[0].ToFloat()));
 	});
 	
 	

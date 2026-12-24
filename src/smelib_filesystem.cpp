@@ -35,7 +35,10 @@ namespace sme
 				if (_stream.bad()) {
 					return 0;
 				}
-				return static_cast<size_t>(_stream.gcount());
+				const auto count = static_cast<size_t>(_stream.gcount());
+				// Конец файла — не ошибка. С поднятым флагом Tell вернул бы 0, а Size — перемотал в начало.
+				if (_stream.eof()) _stream.clear();
+				return count;
 			}
 			
 			size_t Write(std::span<const std::byte> buffer) override
@@ -115,7 +118,13 @@ namespace sme
 					case files::OpenMode::ReadWrite: flags |= std::ios::in | std::ios::out; break;
 					case files::OpenMode::WriteRead: flags |= std::ios::in | std::ios::out | std::ios::trunc; break;
 				}
-				std::fstream stream(ToSlashSeparators(path), flags);
+				const std::string normalized = ToSlashSeparators(path);
+				// Каталог открылся бы как пустой файл, и #include "ui" молча ничего не подключил бы.
+				std::error_code ec;
+				if (std::filesystem::is_directory(normalized, ec)) {
+					return nullptr;
+				}
+				std::fstream stream(normalized, flags);
 				if (!stream.is_open()) {
 					return nullptr;
 				}

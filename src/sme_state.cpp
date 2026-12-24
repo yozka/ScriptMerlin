@@ -5,6 +5,19 @@
 
 namespace sme {
 
+// Кадр ищется во всех вызовах, а не только в верхнем: call(&v, fid) выполняет fid в новом
+// RunState, а v живёт в кадре под ним. generation уникален, чужой кадр не подойдёт.
+Value* State::FindLocal(const LocalReference& reference) {
+    for (auto run = runStack.rbegin(); run != runStack.rend(); ++run) {
+        if (reference.frame >= run->frames.size()) continue;
+        Frame& frame = run->frames[reference.frame];
+        if (frame.generation == reference.frameGeneration && reference.slot < frame.regs.size()) {
+            return &frame.regs[reference.slot];
+        }
+    }
+    return nullptr;
+}
+
 size_t State::FreshFrameId() {
     size_t id = frameSerial++;
     if (frameSerial == 0) {

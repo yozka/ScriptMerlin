@@ -9,7 +9,8 @@
 // #abort. #ifdef однострочный: берётся следующая непустая строка,
 // блока и #else нет. #def задаёт compile-time макрос. Текст значения разбирает
 // тот же лексер, что и скрипт, чтобы 0b, 1e2 и ведущий ноль не разъехались.
-// #include ищет файл в переданной IFileSystem: рядом с текущим и в корне юнита.
+// #include ищет файл в переданной IFileSystem: рядом с текущим, в корне юнита и
+// последним — по пути как есть, от рабочего каталога приложения.
 
 #include <algorithm>
 #include <cctype>
@@ -39,6 +40,8 @@ namespace sme
 	error::Result<std::string> stripComments(std::string_view source, std::string_view name) {
 		error::Result<std::string> result;
 		std::string& out = result;
+		// Из-за BOM директива в первой строке не начиналась бы с '#'.
+		if (source.starts_with("\xEF\xBB\xBF")) source.remove_prefix(3);
 		out.reserve(source.size());
 		int line = 1;
 		for (size_t i = 0; i < source.size();) {
@@ -216,9 +219,9 @@ namespace sme
 		std::optional<std::string> Resolve(const std::string& current, const std::string& spec) const {
 			if (!_files) return std::nullopt;
 			const std::string candidates[] = {
-				spec,
 				JoinPath(ParentPath(current), spec),
-				JoinPath(_root, spec)
+				JoinPath(_root, spec),
+				spec
 			};
 			for (const std::string& candidate : candidates) {
 				if (_files->FileInfo(candidate)) {
@@ -250,51 +253,39 @@ namespace sme
 			_current = previous;
 		}
 		
-		// lineBase нужен, чтобы строка из #ifdef не начинала нумерацию заново с 1.
-		void ExpandStream(const std::string& text, const std::string& name, int lineBase = 0) {
+		// Каждой строке файла соответствует строка результата, пустая вместо директивы: лексер
+		// и парсер считают строки по результату, и номер в сообщении не должен сдвинуться.
+		void ExpandStream(const std::string& text, const std::string& name) {
 			std::stringstream stream(text);
 			std::string line;
-			int lineNo = lineBase;
-			while (!_error && std::getline(stream, line)) {
+			int lineNo = 0;
+			while (!_error && !_abort && std::getline(stream, line)) {
 				++lineNo;
-				if (!line.empty() && line.back() == '\r') {
-					line.pop_back();
+				line = trim(line);
+				if (!PassConditions(stream, line, lineNo)) continue;
+				if (line.empty() || line[0] != '#') {
+					auto expanded = Expand(line, 0, name, lineNo);
+					if (!expanded) continue;
+					_out += *expanded;
+					_out.push_back('\n');
+					continue;
 				}
-				std::string trimmed = trim(line);
-				if (_abort) {
-					break;
-				}
-				if (startsWithWord(trimmed, "#include")) {
+				_out.push_back('\n');
+				if (startsWithWord(line, "#include")) {
 					if (_current.empty()) {
 						AddError(error::Code::PREPROCESSING_INCLUDE_NOT_AVAILABLE,
 							"include is not available in " + name, name, lineNo);
 						continue;
 					}
-					IncludeLine(_current, trimmed, lineNo);
-					continue;
-				}
-				if (startsWithWord(trimmed, "#def")) {
-					DefineLine(trimmed, name, lineNo);
-					continue;
-				}
-				if (startsWithWord(trimmed, "#ifdef") || startsWithWord(trimmed, "#ifndef")) {
-					ConditionalLine(stream, trimmed, name, lineNo);
-					if (_abort) break;
-					continue;
-				}
-				if (startsWithWord(trimmed, "#abort")) {
+					IncludeLine(_current, line, lineNo);
+				} else if (startsWithWord(line, "#def")) {
+					DefineLine(line, name, lineNo);
+				} else if (startsWithWord(line, "#abort")) {
 					_abort = true;
-					break;
-				}
-				if (!trimmed.empty() && trimmed[0] == '#') {
+				} else {
 					AddError(error::Code::PREPROCESSING_UNKNOWN_DIRECTIVE,
 						"unknown directive in " + name, name, lineNo);
-					continue;
 				}
-				auto expanded = Expand(line, 0, name, lineNo);
-				if (!expanded) continue;
-				_out += *expanded;
-				_out.push_back('\n');
 			}
 		}
 		
@@ -440,41 +431,22 @@ namespace sme
 			_literals.push_back(std::move(literal));
 		}
 		
-		// Следующая непустая строка — вся ветка. Вложенный #ifdef на этой строке
-		// читается тем же expandStream, с номером строки исходного файла.
-		void ConditionalLine(std::stringstream& stream, const std::string& line, const std::string& name, int& lineNo) {
-			const bool negate = startsWithWord(line, "#ifndef");
-			const size_t skip = negate ? 7 : 6;
-			std::string ident = trim(line.substr(skip));
-			const bool take = negate ? !Defined(ident) : Defined(ident);
-			std::string next;
-			while (std::getline(stream, next)) {
-				++lineNo;
-				if (!next.empty() && next.back() == '\r') next.pop_back();
-				if (!trim(next).empty()) break;
+		// Ветка #ifdef — одна следующая непустая строка. Если это снова #ifdef, то и его строка.
+		// После вызова line — строка, которую надо обработать. false: строка пропущена или файл кончился.
+		bool PassConditions(std::stringstream& stream, std::string& line, int& lineNo) {
+			bool take = true;
+			while (startsWithWord(line, "#ifdef") || startsWithWord(line, "#ifndef")) {
+				const bool negate = startsWithWord(line, "#ifndef");
+				if (Defined(trim(line.substr(negate ? 7 : 6))) == negate) take = false;
+				do {
+					_out.push_back('\n');
+					if (!std::getline(stream, line)) return false;
+					++lineNo;
+					line = trim(line);
+				} while (line.empty());
 			}
-			if (!stream && next.empty()) return;
-			if (take) {
-				ExpandStream(next, name, lineNo - 1);
-			} else {
-				SkipDirective(stream, next, lineNo);
-			}
-		}
-		
-		void SkipDirective(std::stringstream& stream, const std::string& line, int& lineNo) {
-			std::string trimmed = trim(line);
-			if (!startsWithWord(trimmed, "#ifdef") && !startsWithWord(trimmed, "#ifndef")) {
-				return;
-			}
-			std::string next;
-			while (std::getline(stream, next)) {
-				++lineNo;
-				if (!next.empty() && next.back() == '\r') next.pop_back();
-				if (!trim(next).empty()) break;
-			}
-			if (!next.empty()) {
-				SkipDirective(stream, next, lineNo);
-			}
+			if (!take) _out.push_back('\n');
+			return take;
 		}
 		
 		// Глубина больше 32 — ошибка. Раньше хвост вроде #def A A молча оставался нераскрытым.
@@ -486,24 +458,24 @@ namespace sme
 				return std::nullopt;
 			}
 			std::string out;
-			bool inString = false;
+			char quote = 0; // внутри ", ' и ` макросы не раскрываются
 			for (size_t i = 0; i < text.size();) {
 				char c = text[i];
-				if (inString) {
+				if (quote != 0) {
 					out.push_back(c);
 					if (c == '\\' && i + 1 < text.size()) {
 						out.push_back(text[++i]);
 						++i;
 						continue;
 					}
-					if (c == '"') {
-						inString = false;
+					if (c == quote) {
+						quote = 0;
 					}
 					++i;
 					continue;
 				}
-				if (c == '"') {
-					inString = true;
+				if (c == '"' || c == '\'' || c == '`') {
+					quote = c;
 					out.push_back(c);
 					++i;
 					continue;
@@ -519,7 +491,11 @@ namespace sme
 					if (it != _defines.end() && !it->second.empty()) {
 						auto expanded = Expand(it->second, depth + 1, name, lineNo);
 						if (!expanded) return std::nullopt;
+						// Пробелы не дают значению склеиться с соседями: при #def N -1 запись x-N
+						// превратилась бы в x--1.
+						out.push_back(' ');
 						out += *expanded;
+						out.push_back(' ');
 					} else {
 						out += ident;
 					}

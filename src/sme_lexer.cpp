@@ -10,8 +10,11 @@
 
 #include <cctype>
 #include <charconv>
+#include <cmath>
 #include <cstdint>
 #include <limits>
+#include <locale>
+#include <sstream>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -334,6 +337,18 @@ private:
         return token;
     }
 
+    // std::from_chars для дробных есть на устройствах Apple только с версии 26, поэтому поток.
+    // Число читается как double: очень маленькое float поток посчитал бы ошибкой.
+    // false — число не помещается во float.
+    static bool ReadFloat(const std::string& text, float& value) {
+        std::istringstream input(text);
+        input.imbue(std::locale::classic()); // точка, какую бы локаль ни выбрало приложение
+        double number = 0;
+        if (!(input >> number)) return false;
+        value = static_cast<float>(number);
+        return std::isfinite(value) && (value != 0.f || number == 0);
+    }
+
     // 0x и 0b укладываются в 32 бита и читаются как знаковый int:
     // 0xFFFFFFFF — это -1, значение длиннее 32 бит — ошибка.
     // Десятичное 2147483648 запоминается текстом: унарный минус перед ним
@@ -431,9 +446,7 @@ private:
         Token token = At(line, isFloat ? Token::Kind::Float : Token::Kind::Int);
         token.text = text;
         if (isFloat) {
-            const auto [end, status] = std::from_chars(text.data(), text.data() + text.size(),
-                token.floatValue, std::chars_format::general);
-            if (status != std::errc{} || end != text.data() + text.size()) {
+            if (!ReadFloat(text, token.floatValue)) {
                 Report(error::Code::LEXING_NUMERIC_LITERAL_OUT_OF_RANGE,
                     "numeric literal out of range in " + _name, line);
                 return Invalid();

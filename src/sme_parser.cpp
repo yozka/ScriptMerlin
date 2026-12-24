@@ -94,6 +94,18 @@ private:
     }
 
     Token Consume(Token::Kind kind, const std::string& what) {
+        // Лексер всегда склеивает ']]'. В t[idx[0]] здесь нужна одна скобка, вторая остаётся на месте.
+        if (kind == Token::Kind::RBracket && Check(Token::Kind::RChar)) {
+            _tokens[_pos].kind = Token::Kind::RBracket;
+            Account(kind);
+            return _tokens[_pos];
+        }
+        // В s[[t[0]]] первая скобка из ']]' уже ушла индексу, поэтому ']]' собирается из двух.
+        if (kind == Token::Kind::RChar && Check(Token::Kind::RBracket) &&
+            _tokens[_pos + 1].kind == Token::Kind::RBracket) {
+            ++_pos;
+            return _tokens[_pos++];
+        }
         if (!Check(kind)) {
             Report(error::Code::PARSE_EXPECTED_TOKEN,
                 "expected " + what + " in " + _name + ", got " + Spell(Peek()), Peek().line);
@@ -112,13 +124,15 @@ private:
         }
     }
 
+    // tab, ref и ptr — обычные имена. Объявлением их делает только имя следом: tab t;
     bool IsDeclKeyword() {
         if (Check(Token::Kind::KwVar) || Check(Token::Kind::KwInt) || Check(Token::Kind::KwFloat) || Check(Token::Kind::KwStr)) {
             return true;
         }
         if (!Check(Token::Kind::Identifier)) return false;
         const std::string& text = Peek().text;
-        return text == "tab" || text == "ref" || text == "ptr";
+        return (text == "tab" || text == "ref" || text == "ptr") &&
+            _tokens[_pos + 1].kind == Token::Kind::Identifier;
     }
 
     GlobalKind DeclKind() const {
@@ -319,10 +333,12 @@ private:
 
     std::unique_ptr<Stmt> ParseLocalDecl() {
         int line = Peek().line;
+        const GlobalKind type = DeclKind();
         ++_pos;
         auto block = MakeStmt(Stmt::Kind::Block, line);
         do {
             auto var = MakeStmt(Stmt::Kind::Var, Peek().line);
+            var->type = type;
             var->name = Consume(Token::Kind::Identifier, "variable name").text;
             if (Match(Token::Kind::Assign)) {
                 var->expr = ParseExpr();
@@ -336,10 +352,79 @@ private:
         return block;
     }
 
+    // Условие if и while и предел for разрешено писать без скобок, поэтому после ')' они могут
+    // продолжаться: if (a) && (b) {. Но если за скобкой начинается новый оператор, выражение
+    // закончилось: if (x) ++i; — это не (x)++, а if (x) *p = 1; — не умножение.
+    std::unique_ptr<Expr> ParseHeaderExpr() {
+        if (!Check(Token::Kind::LParen) || LookingAtCast() || !StatementAfterParens()) return ParseExpr();
+        Consume(Token::Kind::LParen, "'('");
+        auto expr = ParseExpr();
+        Consume(Token::Kind::RParen, "')'");
+        return expr;
+    }
+
+    // Начинается ли за парной ')' оператор: ++i;, *p = 1;, (t)[0] += 1; или *p++;.
+    // Всё остальное продолжает выражение: (a) * b > 9, (n)-- {, (f)(x).
+    bool StatementAfterParens() const {
+        size_t i = AfterBrackets(_pos);
+        while (_tokens[i].kind == Token::Kind::Newline) ++i;
+        auto atUpdate = [&] {
+            return _tokens[i].kind == Token::Kind::PlusPlus || _tokens[i].kind == Token::Kind::MinusMinus;
+        };
+        const bool prefix = atUpdate();
+        if (prefix) ++i;
+        else if (_tokens[i].kind != Token::Kind::Star && _tokens[i].kind != Token::Kind::LParen) return false;
+        const size_t target = i;
+        i = AfterTarget(i);
+        if (i == target) return false;
+        if (!prefix) {
+            if (AsAssign(_tokens[i].kind)) return true;
+            if (!atUpdate()) return false;
+            ++i;
+        }
+        const Token::Kind last = _tokens[i].kind;
+        return last == Token::Kind::Newline || last == Token::Kind::Semicolon || last == Token::Kind::RBrace ||
+            last == Token::Kind::KwElse || last == Token::Kind::End;
+    }
+
+    static bool OpensBracket(Token::Kind kind) {
+        return kind == Token::Kind::LParen || kind == Token::Kind::LBracket || kind == Token::Kind::LChar;
+    }
+
+    // Номер лексемы за парной скобкой. '[[' и ']]' считаются за две.
+    size_t AfterBrackets(size_t i) const {
+        int depth = 0;
+        do {
+            switch (_tokens[i].kind) {
+            case Token::Kind::LParen:
+            case Token::Kind::LBracket: ++depth; break;
+            case Token::Kind::LChar: depth += 2; break;
+            case Token::Kind::RParen:
+            case Token::Kind::RBracket: --depth; break;
+            case Token::Kind::RChar: depth -= 2; break;
+            case Token::Kind::End: return i;
+            default: break;
+            }
+            ++i;
+        } while (depth > 0);
+        return i;
+    }
+
+    // Номер лексемы за целью записи: *p, (t)[0], obj.x, var(id). Если там '=', здесь начинается запись.
+    size_t AfterTarget(size_t i) const {
+        while (_tokens[i].kind == Token::Kind::Star) ++i;
+        if (_tokens[i].kind == Token::Kind::Identifier || _tokens[i].kind == Token::Kind::KwVar) ++i;
+        while (true) {
+            if (OpensBracket(_tokens[i].kind)) i = AfterBrackets(i);
+            else if (_tokens[i].kind == Token::Kind::Dot && _tokens[i + 1].kind == Token::Kind::Identifier) i += 2;
+            else return i;
+        }
+    }
+
     std::unique_ptr<Stmt> ParseIf() {
         Token token = Consume(Token::Kind::KwIf, "'if'");
         auto stmt = MakeStmt(Stmt::Kind::If, token.line);
-        stmt->expr = ParseExpr();
+        stmt->expr = ParseHeaderExpr();
         stmt->body = ParseSuite();
         SkipNewlines();
         if (Match(Token::Kind::KwElse)) {
@@ -357,7 +442,7 @@ private:
     std::unique_ptr<Stmt> ParseWhile() {
         Token token = Consume(Token::Kind::KwWhile, "'while'");
         auto stmt = MakeStmt(Stmt::Kind::While, token.line);
-        stmt->expr = ParseExpr();
+        stmt->expr = ParseHeaderExpr();
         stmt->body = ParseSuite();
         return stmt;
     }
@@ -397,7 +482,7 @@ private:
         Consume(Token::Kind::Assign, "'='");
         stmt->expr = ParseExpr();
         Consume(Token::Kind::DotDot, "'..'");
-        stmt->expr2 = ParseExpr();
+        stmt->expr2 = ParseHeaderExpr();
         stmt->body = ParseSuite();
         return stmt;
     }
@@ -505,7 +590,10 @@ private:
             size_t save = _pos;
             SkipNewlines();
             auto op = AsBinary(Peek().kind);
-            if (!op || op->prec < minPrec) {
+            // «*p = 3» с новой строки — отдельный оператор, а не продолжение умножения.
+            const bool newStatement = _pos != save && _group == 0 && _braceExpr == 0 &&
+                Check(Token::Kind::Star) && AsAssign(_tokens[AfterTarget(_pos)].kind);
+            if (!op || op->prec < minPrec || newStatement) {
                 _pos = save;
                 break;
             }
@@ -522,19 +610,18 @@ private:
         return left;
     }
 
+    // Каст начинается со слова в скобках: (int)x, (str "%d")x. Выражение (str(x) == "1") начинается
+    // так же, но в нём за словом стоит скобка вызова.
     bool LookingAtCast() {
-        if (_tokens[_pos].kind != Token::Kind::LParen) {
-            return false;
-        }
-        size_t i = _pos + 1;
-        while (i < _tokens.size() && _tokens[i].kind == Token::Kind::Newline) {
-            ++i;
-        }
-        if (i >= _tokens.size()) {
-            return false;
-        }
-        Token::Kind kind = _tokens[i].kind;
-        return kind == Token::Kind::KwInt || kind == Token::Kind::KwFloat || kind == Token::Kind::KwStr;
+        if (!Check(Token::Kind::LParen)) return false;
+        size_t i = _pos;
+        auto next = [&] {
+            do ++i; while (_tokens[i].kind == Token::Kind::Newline);
+            return _tokens[i].kind;
+        };
+        const Token::Kind type = next();
+        return (type == Token::Kind::KwInt || type == Token::Kind::KwFloat || type == Token::Kind::KwStr) &&
+            next() != Token::Kind::LParen;
     }
 
     std::unique_ptr<Expr> ParseUnary() {
@@ -765,9 +852,16 @@ private:
             --_braceExpr;
             return expr;
         }
-        if (Match(Token::Kind::LBracket)) {
+        // [[1, 2], [3, 4]]: в начале выражения '[[' — это две скобки, а не символ строки.
+        // Первая открывает этот список, вторая остаётся вложенному.
+        const bool nested = Check(Token::Kind::LChar);
+        if (nested) {
+            _tokens[_pos].kind = Token::Kind::LBracket;
+            Account(Token::Kind::LBracket);
+        }
+        if (nested || Match(Token::Kind::LBracket)) {
             auto expr = MakeExpr(Expr::Kind::List, token.line);
-            if (!Check(Token::Kind::RBracket)) {
+            if (!Check(Token::Kind::RBracket) && !Check(Token::Kind::RChar)) {
                 do {
                     expr->kids.push_back(ParseExpr());
                 } while (Match(Token::Kind::Comma));

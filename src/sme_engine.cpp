@@ -251,7 +251,7 @@ namespace sme
 
 	// Общий путь call и callIndex: выполнить и вернуть владеющее значение либо ошибку.
 	error::Result<Value> Engine::Invoke(size_t index, Arguments args) {
-		const bool nested = !_state->runStack.empty();
+		const bool nested = _state->Running();
 		if (!nested) {
 			_state->ClearRuntimeError();
 		} else if (_state->hasRuntimeError) {
@@ -270,7 +270,7 @@ namespace sme
 
 	error::Result<Value> Engine::Call(std::string_view function, Arguments args)
 	{
-		if (_state->runStack.empty()) {
+		if (!_state->Running()) {
 			_state->ClearRuntimeError();
 		} else if (_state->hasRuntimeError) {
 			return {Value::Null(), _state->GetRuntimeError()};
@@ -281,7 +281,7 @@ namespace sme
 		if (it == _state->functions.end()) {
 			error::Error error = _state->MakeRuntimeError(error::Code::ENGINE_UNKNOWN_FUNCTION,
 				"unknown function '" + std::string(function) + "'");
-			if (!_state->runStack.empty()) {
+			if (_state->Running()) {
 				_state->RecordRuntimeError(error.Code(), error.Message());
 				return {Value::Null(), _state->GetRuntimeError()};
 			}
@@ -291,17 +291,10 @@ namespace sme
 		return Invoke(index, args);
 	}
 
-	// Пауза — свойство верхнего кадра, а не отдельный флаг. Вложенный call,
-	// который доработал до конца, не имеет права погасить stop нижнего кадра.
+	// Пауза — свойство верхнего вызова. Вложенный call, который доработал до конца,
+	// не имеет права погасить stop нижнего.
 	bool Engine::IsStopped() const {
-		if (_state->runStack.empty()) return false;
-		const RunState& active = _state->runStack.back();
-		if (active.frames.empty()) return false;
-		const Frame& frame = active.frames.back();
-		if (frame.function >= _state->functions.size()) return false;
-		const Chunk& chunk = _state->functions[frame.function];
-		if (frame.ip == 0 || frame.ip > chunk.code.size()) return false;
-		return chunk.code[frame.ip - 1].op == Op::Stop;
+		return !_state->runStack.empty() && _state->runStack.back().paused;
 	}
 
 	error::Result<Value> Engine::Resume()
@@ -352,7 +345,7 @@ namespace sme
 	}
 
 	error::Result<Value> Engine::CallIndex(size_t index, Arguments args) {
-		if (_state->runStack.empty()) {
+		if (!_state->Running()) {
 			_state->ClearRuntimeError();
 		} else if (_state->hasRuntimeError) {
 			return {Value::Null(), _state->GetRuntimeError()};
@@ -360,7 +353,7 @@ namespace sme
 		if (index >= _state->functions.size()) {
 			error::Error error = _state->MakeRuntimeError(error::Code::ENGINE_FUNCTION_INDEX_OUT_OF_RANGE,
 				"function index is out of range");
-			if (!_state->runStack.empty()) {
+			if (_state->Running()) {
 				_state->RecordRuntimeError(error.Code(), error.Message());
 				return {Value::Null(), _state->GetRuntimeError()};
 			}
@@ -392,15 +385,9 @@ namespace sme
 			}
 			return _state->globals[global->slot].value;
 		}
-		const LocalReference& local = std::get<LocalReference>(value);
-		if (_state->runStack.empty() || local.frame >= _state->runStack.back().frames.size()) {
-			return Value::Null();
-		}
-		const Frame& frame = _state->runStack.back().frames[local.frame];
-		if (frame.generation != local.frameGeneration || local.slot >= frame.regs.size()) {
-			return Value::Null();
-		}
-		return frame.regs[local.slot];
+		const auto* reference = std::get_if<LocalReference>(&value);
+		const Value* local = reference ? _state->FindLocal(*reference) : nullptr;
+		return local ? *local : Value::Null();
 	}
 
 	void Engine::ResizeTable(const Value& table, size_t size)

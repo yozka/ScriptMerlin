@@ -74,6 +74,6 @@ func main() {
         return 1;
     }
     const sme::Value& result = callResult;
-    std::cout << result.ToString() << "\n";
+    std::cout << result.CastString() << "\n";
     return std::get<int>(result) == 43 ? 0 : 1;
 }

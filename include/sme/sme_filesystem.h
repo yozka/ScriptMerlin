@@ -41,7 +41,8 @@ namespace sme::files
 	public:
 		using UPtr = std::unique_ptr<IFile>;
 		using Ptr = std::shared_ptr<IFile>;
-		using FileInfo = std::optional<FileInfo>;
+		// Полное имя обязательно: иначе псевдоним меняет смысл имени FileInfo, и GCC его отвергает.
+		using FileInfo = std::optional<files::FileInfo>;
 		
 	public:
 		virtual ~IFile() = default;

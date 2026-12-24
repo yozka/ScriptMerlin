@@ -16,8 +16,11 @@
 #include <array>
 #include <chrono>
 #include <cstdint>
+#include <cstring>
 #include <iomanip>
 #include <iostream>
+#include <limits>
+#include <locale>
 #include <memory>
 #include <span>
 #include <string>
@@ -2001,6 +2004,680 @@ TEST(Language, Stop)
     EXPECT_EQ(globalInt(engine, "lang_stop_mark"), 99);
     ASSERT_TRUE(value.IsInteger());
     EXPECT_EQ(std::get<int>(value), 0);
+}
+
+namespace {
+
+void installAll(sme::Engine& engine) {
+    engine.SetFileSystem(sme::MakeStdFileSystem());
+    sme::library::InstallDefault(engine);
+    sme::library::InstallMath(engine);
+    sme::library::InstallGS(engine);
+}
+
+// Загружает текст в новый движок и вызывает main. Ошибка загрузки приходит так же, как ошибка вызова.
+sme::error::Result<sme::Value> runSource(std::string_view source) {
+    sme::Engine engine;
+    installAll(engine);
+    if (auto error = engine.LoadSource(source)) return {sme::Value::Null(), std::move(error)};
+    return engine.Call("main");
+}
+
+std::string sourceText(std::string_view source) {
+    auto result = runSource(source);
+    return result.error ? "error: " + result.error->Message() : result.CastString();
+}
+
+// То же для тела main. Результат текстом: числа, строки и таблицы сравниваются одинаково.
+std::string evaluate(const std::string& body) {
+    return sourceText("func main() {\n" + body + "\n}\n");
+}
+
+// Хранит свойство ровно в том виде, в каком его передал скрипт.
+class Holder : public sme::IScriptObject {
+public:
+    sme::Value stored = sme::Value::String("abc");
+
+    void SetProperty(sme::Engine&, std::string_view, const sme::Value& value) override { stored = value; }
+    sme::Value GetProperty(sme::Engine&, std::string_view) const override { return stored; }
+    sme::Value Call(sme::Engine&, std::string_view, sme::Arguments) override { return sme::Value::Null(); }
+};
+
+// Файлы в памяти. Путь ищется буквально, поэтому видно, в каком порядке их перебирает #include.
+class MemoryFileSystem : public sme::files::IFileSystem {
+public:
+    explicit MemoryFileSystem(std::unordered_map<std::string, std::string> files) : _files(std::move(files)) {}
+
+    sme::files::IFile::FileInfo FileInfo(const std::string& path) override {
+        const auto file = _files.find(path);
+        if (file == _files.end()) return std::nullopt;
+        sme::files::FileInfo info;
+        info.size = static_cast<int64_t>(file->second.size());
+        return info;
+    }
+    sme::files::IFile::UPtr Open(const std::string& path, sme::files::OpenMode) override {
+        const auto file = _files.find(path);
+        return file == _files.end() ? nullptr : std::make_unique<File>(file->second);
+    }
+    bool Remove(const std::string& path) override { return _files.erase(path) != 0; }
+
+private:
+    class File : public sme::files::IFile {
+    public:
+        explicit File(std::string text) : _text(std::move(text)) {}
+
+        size_t Read(std::span<std::byte> buffer) override {
+            const size_t count = std::min(buffer.size(), _text.size() - _position);
+            std::memcpy(buffer.data(), _text.data() + _position, count);
+            _position += count;
+            return count;
+        }
+        size_t Write(std::span<const std::byte>) override { return 0; }
+        bool Seek(int64_t, sme::files::Seek) override { return false; }
+        int64_t Size() override { return static_cast<int64_t>(_text.size()); }
+        int64_t Tell() override { return static_cast<int64_t>(_position); }
+
+    private:
+        std::string _text;
+        size_t _position = 0;
+    };
+
+    std::unordered_map<std::string, std::string> _files;
+};
+
+std::string runFiles(std::unordered_map<std::string, std::string> files, const std::string& path) {
+    sme::Engine engine;
+    installAll(engine);
+    engine.SetFileSystem(std::make_shared<MemoryFileSystem>(std::move(files)));
+    if (auto error = engine.Load(path)) return "error: " + error->Message();
+    return callValue(engine, "main").CastString();
+}
+
+}  // анонимное пространство имён
+
+// Формат приходит из скрипта, а printf и scanf ему верят: %s прочитал бы число как адрес,
+// а при чтении записал бы строку поверх int.
+TEST(Cast, UnsafeFormatIsRejected)
+{
+    for (const char* cast : {
+        R"gs((str "%s")5)gs", R"gs((str "%n")5)gs", R"gs((str "%p")5)gs", R"gs((str "%")5)gs",
+        R"gs((str "%d %d")5)gs", R"gs((str "%*d")5)gs", R"gs((str "%9999d")5)gs", R"gs((str "%.9999f")1.5)gs",
+        R"gs((int "%s")"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")gs",
+        R"gs((int "%64c")"AAAAAAAA")gs", R"gs((int "%[A-Z]")"AAAAAAAA")gs", R"gs((int "%d %d")"1 2")gs",
+        R"gs((float "%s")"AAAAAAAA")gs"}) {
+        auto result = runSource(std::string("func main() { return ") + cast + "; }");
+        ASSERT_TRUE(result.error) << cast;
+        EXPECT_EQ(result.error->Code(), sme::error::Code::VM_UNSUPPORTED_CAST_FORMAT) << cast;
+    }
+}
+
+TEST(Cast, NumberIsConvertedToWhatFormatExpects)
+{
+    EXPECT_EQ(evaluate(R"gs(return (str "%.2f")5;)gs"), "5.00");
+    EXPECT_EQ(evaluate(R"gs(return (str "%.0f")16777217;)gs"), "16777217");
+    EXPECT_EQ(evaluate(R"gs(return (str "%d")2.7;)gs"), "2");
+    EXPECT_EQ(evaluate(R"gs(return (str "%.1f")null;)gs"), "0.0");
+    EXPECT_EQ(evaluate(R"gs(return (int "%f")"3.7";)gs"), "3");
+    EXPECT_EQ(evaluate(R"gs(return (float "%d")"5";)gs"), "5");
+}
+
+TEST(Cast, UsualFormatsStillWork)
+{
+    EXPECT_EQ(evaluate(R"gs(return (str "%02i")7 + (str "%+d")5 + (str "%x")255 + (str "%u")9;)gs"), "07+5ff9");
+    EXPECT_EQ(evaluate(R"gs(return (str "%c")65 + (str "%.2lf")1.5 + (str "%5.1f|")2.25;)gs"), "A1.50  2.2|");
+    EXPECT_EQ(evaluate(R"gs(return (str "%d%%")50 + (str "id=%d;")5 + (str "none")5;)gs"), "50%id=5;none");
+    EXPECT_EQ(evaluate(R"gs(return (int "%x")"ff" + (int "id=%d")"id=42" + (int "%2d")"123" + (int "%c")"A";)gs"), "374");
+    // У строки формат не используется.
+    EXPECT_EQ(evaluate(R"gs(return (str "%s")"text";)gs"), "text");
+}
+
+TEST(Cast, IntAndFloatWorkAsFunctions)
+{
+    EXPECT_EQ(evaluate(R"(return int("42") + 1;)"), "43");
+    EXPECT_EQ(evaluate(R"(return float("1.5") + int(2.9);)"), "3.5");
+
+    // Функция приложения с таким именем важнее.
+    sme::Engine engine;
+    engine.RegisterFn("int", [](sme::Engine&, sme::Arguments) { return sme::Value::Integer(-1); });
+    ASSERT_FALSE(engine.LoadSource(R"(func main() { return int("42"); })"));
+    EXPECT_EQ(callValue(engine, "main").ToInteger(), -1);
+}
+
+// Вызвавший скрипт ждёт результат сразу, продолжить такой вызов потом некому.
+TEST(Stop, NestedCallCannotStop)
+{
+    sme::Engine engine;
+    installAll(engine);
+    ASSERT_FALSE(engine.LoadSource(R"(
+        func p() {
+            stop;
+            return 7;
+        }
+        func main() { a = 1; b = 2; c = 3; d = 4; e = 5; x = call(gs_fid("p")); return 100 + a; }
+    )"));
+
+    auto result = engine.Call("main");
+    ASSERT_TRUE(result.error);
+    EXPECT_EQ(result.error->Code(), sme::error::Code::VM_STOP_IN_NESTED_CALL);
+    EXPECT_EQ(result.error->Location().function, "p");
+    EXPECT_EQ(result.error->Location().line, 3);
+    EXPECT_FALSE(engine.IsStopped());
+
+    // На стеке ничего не осталось: движок загружает и выполняет дальше.
+    ASSERT_FALSE(engine.LoadSource("func main() { return 3; }"));
+    EXPECT_EQ(callValue(engine, "main").ToInteger(), 3);
+}
+
+TEST(Stop, ErrorDuringPauseBelongsToItsOwnCall)
+{
+    sme::Engine engine;
+    ASSERT_FALSE(engine.LoadSource(R"(
+        func paused() { stop; return 5; }
+        func bad() { return 1 / 0; }
+        func good() { return 2; }
+    )"));
+    ASSERT_FALSE(engine.Call("paused").error);
+    ASSERT_TRUE(engine.IsStopped());
+
+    ASSERT_TRUE(engine.Call("bad").error);
+    EXPECT_EQ(callValue(engine, "good").ToInteger(), 2);
+    ASSERT_TRUE(engine.Call("missing").error);
+    auto good = engine.CallIndex(*engine.FindFunction("good"), {});
+    ASSERT_FALSE(good.error);
+    EXPECT_EQ(good.ToInteger(), 2);
+
+    EXPECT_TRUE(engine.IsStopped());
+    auto resumed = engine.Resume();
+    ASSERT_FALSE(resumed.error);
+    EXPECT_EQ(resumed.ToInteger(), 5);
+    EXPECT_FALSE(engine.IsStopped());
+}
+
+TEST(Stop, PausedCallsResumeFromTheLast)
+{
+    sme::Engine engine;
+    ASSERT_FALSE(engine.LoadSource(R"(
+        func first() { stop; stop; return 1; }
+        func second() { stop; return 2; }
+    )"));
+    ASSERT_FALSE(engine.Call("first").error);
+    ASSERT_FALSE(engine.Call("second").error);
+    EXPECT_EQ(engine.Resume().ToInteger(), 2);
+    EXPECT_TRUE(engine.IsStopped());
+    ASSERT_FALSE(engine.Resume().error);
+    EXPECT_TRUE(engine.IsStopped());
+    EXPECT_EQ(engine.Resume().ToInteger(), 1);
+    EXPECT_FALSE(engine.IsStopped());
+}
+
+TEST(RuntimeError, NothingRunsAfterError)
+{
+    sme::Engine engine;
+    engine.SetGlobal("t", sme::Value::Table({sme::Value::Integer(0)}));
+    ASSERT_FALSE(engine.LoadSource(R"(
+        int g;
+        func write_global() { x = 1 / 0; g = 7; return 1; }
+        func write_table() { x = 1 / 0; t[0] = 7; return 1; }
+        func overflow() { g = 2147483647; g = g + 1; return 1; }
+    )"));
+
+    ASSERT_TRUE(engine.Call("write_global").error);
+    EXPECT_EQ(globalInt(engine, "g"), 0);
+    ASSERT_TRUE(engine.Call("write_table").error);
+    EXPECT_EQ(engine.GlobalAt(*engine.FindGlobal("t")).CastString(), "[0]");
+    auto overflow = engine.Call("overflow");
+    ASSERT_TRUE(overflow.error);
+    EXPECT_EQ(overflow.error->Code(), sme::error::Code::VM_INTEGER_OVERFLOW);
+    EXPECT_EQ(globalInt(engine, "g"), 2147483647);
+}
+
+// Ошибку возвращает сама инструкция, общей проверки в цикле машины нет. Поэтому здесь есть случай
+// на каждую: арифметика с двумя переменными и с числом, унарные операции, каст.
+TEST(RuntimeError, FailingInstructionStopsAtOnce)
+{
+    using sme::error::Code;
+    const std::pair<std::string, Code> cases[] = {
+        {"a = 1; b = 0; x = a / b;", Code::VM_DIVISION_BY_ZERO},
+        {"a = 2147483647; b = 1; x = a + b;", Code::VM_INTEGER_OVERFLOW},
+        {"a = \"a\"; b = 2; x = a * b;", Code::VM_OPERATOR_EXPECTS_NUMBERS},
+        {"a = \"a\"; b = 2; x = a < b;", Code::VM_COMPARISON_EXPECTS_NUMBERS},
+        {"a = 1; x = a / 0;", Code::VM_DIVISION_BY_ZERO},
+        {"a = \"a\"; x = a * 2;", Code::VM_OPERATOR_EXPECTS_NUMBERS},
+        {"a = \"a\"; x = -a;", Code::VM_NEGATION_EXPECTS_NUMBER},
+        {"a = 1.5; x = ~a;", Code::VM_BITWISE_NOT_EXPECTS_INT},
+        {"a = 5; x = (str \"%s\")a;", Code::VM_UNSUPPORTED_CAST_FORMAT},
+        {"a = 3000000000.0; x = (int)a;", Code::VM_INTEGER_OVERFLOW},
+    };
+    for (const auto& [body, code] : cases) {
+        SCOPED_TRACE(body);
+        sme::Engine engine;
+        ASSERT_FALSE(engine.LoadSource("int g;\nfunc main() { " + body + " g = 7; return 1; }"));
+        auto result = engine.Call("main");
+        ASSERT_TRUE(result.error);
+        EXPECT_EQ(result.error->Code(), code);
+        EXPECT_EQ(globalInt(engine, "g"), 0);
+    }
+}
+
+// Из деструктора объекта хоста сообщать об ошибке нельзя: в Debug это ловит ассерт.
+// В Release ошибка всё равно не теряется, её вернёт return или stop.
+TEST(RuntimeError, HostDestructorErrorIsNotLost)
+{
+    class FailsWhenDestroyed : public Holder {
+    public:
+        explicit FailsWhenDestroyed(sme::Engine& engine) : _engine(engine) {}
+        ~FailsWhenDestroyed() override
+        {
+            _engine.RuntimeError(sme::error::Code::VM_EXECUTION_FAILURE, "destroyed");
+        }
+
+    private:
+        sme::Engine& _engine;
+    };
+    for (const std::string ending : {"return 1;", "stop; return 1;"}) {
+        SCOPED_TRACE(ending);
+        sme::Engine engine;
+        engine.RegisterFactory("Item", [](sme::Engine& owner, std::span<const sme::Value>) {
+            return std::make_shared<FailsWhenDestroyed>(owner);
+        });
+        ASSERT_FALSE(engine.LoadSource("func main() { a = newobj<Item>(); a = 1; " + ending + " }"));
+#if SME_TEST_ASSERTS_ENABLED
+        EXPECT_DEATH((void)engine.Call("main"), "raised in a host destructor");
+#else
+        auto result = engine.Call("main");
+        ASSERT_TRUE(result.error);
+        EXPECT_EQ(result.error->Message(), "destroyed");
+        EXPECT_FALSE(engine.IsStopped());
+#endif
+    }
+}
+
+// Локал читается прямо из регистра, поэтому следующий операнд не должен успеть его изменить.
+TEST(EvaluationOrder, OperandIsReadBeforeNextChangesIt)
+{
+    EXPECT_EQ(evaluate("i = 1; x = i + i++; return x;"), "2");
+    EXPECT_EQ(evaluate("i = 1; return i + i++;"), "2");
+    EXPECT_EQ(evaluate("i = 1; return i + (i = 5) + i;"), "11");
+    EXPECT_EQ(evaluate("i = 0; return i || i++;"), "0");
+    EXPECT_EQ(evaluate("i = 0; x = i or i++; return x;"), "0");
+    EXPECT_EQ(evaluate("i = 1; if (i == i++) return 1; return 0;"), "1");
+    EXPECT_EQ(evaluate("i = 1; return [i, i++, i];"), "[1, 1, 2]");
+    EXPECT_EQ(evaluate("t = [1, 2]; return t[t = 0];"), "1");
+    EXPECT_EQ(evaluate(R"(s = "a"; return s + (s[[0]] = 'b') + s;)"), "a98b");
+    EXPECT_EQ(sourceText(R"(
+        func pair(a, b) { return [a, b]; }
+        func main() { i = 1; return pair(i, i++); }
+    )"), "[1, 1]");
+}
+
+TEST(EvaluationOrder, CompoundAssignmentKeepsItsTarget)
+{
+    EXPECT_EQ(evaluate("x = 1; x += x++; return x;"), "2");
+    EXPECT_EQ(evaluate("t = [10, 20]; i = 0; t[i] += i++; return t;"), "[10, 20]");
+    EXPECT_EQ(evaluate("t = [10, 20]; i = 0; t[i] += (i = 1) + 4; return t;"), "[15, 20]");
+}
+
+TEST(EvaluationOrder, CallCanChangeLocalOnlyThroughReference)
+{
+    const std::string inc = "func inc(p) { *p += 1; return 10; }\n";
+    EXPECT_EQ(sourceText(inc + "func main() { x = 1; return x + inc(&x); }"), "11");
+    EXPECT_EQ(sourceText(inc + "func main() { x = 1; x += inc(&x); return x; }"), "11");
+    EXPECT_EQ(sourceText(inc + "func main() { x = 1; p = &x; return [x, inc(p), x]; }"), "[1, 10, 2]");
+    EXPECT_EQ(sourceText(inc + "func main() { x = 1; p = &x; return x + (*p = 5); }"), "6");
+}
+
+TEST(EvaluationOrder, MethodObjectComesBeforeArguments)
+{
+    sme::Engine engine;
+    std::string order;
+    engine.RegisterFn("target", [&order](sme::Engine&, sme::Arguments) {
+        order += 'a';
+        return sme::Value(sme::Handle(std::make_shared<Holder>()));
+    });
+    engine.RegisterFn("argument", [&order](sme::Engine&, sme::Arguments) {
+        order += 'b';
+        return sme::Value::Integer(1);
+    });
+    ASSERT_FALSE(engine.LoadSource("func main() { target().run(argument()); }"));
+    callValue(engine, "main");
+    EXPECT_EQ(order, "ab");
+
+    EXPECT_EQ(evaluate("t = [1]; old = t; t.push(t = [5, 6]); return [old, t];"), "[[1, [5, 6]], [5, 6]]");
+}
+
+// if (x) ++i; — это условие и оператор, а не (x)++.
+TEST(Parser, StatementAfterConditionInParens)
+{
+    EXPECT_EQ(evaluate("x = 1; i = 10; if (x) ++i; return [x, i];"), "[1, 11]");
+    EXPECT_EQ(evaluate("a = 1; i = 0; if (a > 0) ++i; return i;"), "1");
+    EXPECT_EQ(evaluate("i = 5; if (0) ++i; else if (1) --i; return i;"), "4");
+    EXPECT_EQ(evaluate("x = 0; p = &x; if (1) *p = 5; return x;"), "5");
+    EXPECT_EQ(evaluate("x = 0; p = &x; if (1)\n*p += 5;\nreturn x;"), "5");
+    EXPECT_EQ(evaluate("x = 5; p = &x; if (1) *p++; return x;"), "6");
+    EXPECT_EQ(evaluate("x = 5; p = [&x]; k = [0]; if (1) *p[k[0]] = 7; return x;"), "7");
+    EXPECT_EQ(evaluate("t = [0]; if (1) (t)[0] = 5; return t;"), "[5]");
+    EXPECT_EQ(evaluate("t = [[1]]; p = &t; if (1) ++t[0][0]; if (1) { if (2) ++(*p)[0][0] } return t;"), "[[3]]");
+    EXPECT_EQ(sourceText("int g;\nfunc main() { if (1) ++*var(0); a = 1\n*var(0) += 5; return [a, g]; }"), "[1, 6]");
+    EXPECT_EQ(evaluate("i = 0; while (i < 3) ++i; return i;"), "3");
+    EXPECT_EQ(evaluate("x = 3; while (x) --x; return x;"), "0");
+    EXPECT_EQ(evaluate("x = 0; n = 2; for i = 0..(n) ++x; return [x, n];"), "[3, 2]");
+}
+
+// Условие можно писать и без скобок, поэтому после ')' оно имеет право продолжиться.
+TEST(Parser, ConditionContinuesAfterParens)
+{
+    for (const char* condition : {
+        "a > 4", "(a) - 1 > 3", "(a) & 1", "(a) * 2 > 9", "(a) * b++ > 9", "(a) && b == 2", "(a)\n&& (b)", "(t)[0] == 7",
+        "(a) ? b : 0", "(int)\"5\" == a", "(int)(a) == 5", "(str)(a) == \"5\"", "((a) + 1) * 2 == 12", "(int)(9) == 9"}) {
+        EXPECT_EQ(evaluate(std::string("a = 5; b = 2; t = [7]; if ") + condition + " { return 1; } return 0;"), "1") << condition;
+    }
+    EXPECT_EQ(evaluate("x = 5; while (x) - 1 > 0 { x -= 1; } return x;"), "1");
+    EXPECT_EQ(evaluate("a = 5; b = 2; c = 0; if (a) * b c = 1; return c;"), "1");
+    EXPECT_EQ(evaluate("n = 3; c = 0; while (n)-- { c += 1; } return [n, c];"), "[-1, 3]");
+    EXPECT_EQ(evaluate("n = 3; c = 0; while (n)-- c += 1; return [n, c];"), "[-1, 3]");
+    EXPECT_EQ(evaluate("n = 3; c = 0; while (n)--\nc += 1;\nreturn [n, c];"), "[-1, 3]");
+    EXPECT_EQ(sourceText("func twice(x) { return x * 2; }\nfunc main() { if (twice)(4) == 8 { return 1; } return 0; }"), "1");
+}
+
+TEST(Parser, DereferenceOnNewLineIsStatement)
+{
+    EXPECT_EQ(evaluate("x = 0; p = &x; a = 2\n*p = 3\nreturn [a, x];"), "[2, 3]");
+    EXPECT_EQ(evaluate("x = 0; p = [&x]; a = 2\n*p[0] += 3\nreturn [a, x];"), "[2, 3]");
+    EXPECT_EQ(evaluate("b = 4; a = 2\n    * b\nreturn a;"), "8");
+    EXPECT_EQ(evaluate("b = 4; a = 2\n    * b++\nreturn [a, b];"), "[8, 5]");
+    EXPECT_EQ(evaluate("b = 4; a = (2\n    * (b = 5))\nreturn a;"), "10");
+}
+
+TEST(Parser, NestedBrackets)
+{
+    EXPECT_EQ(evaluate("t = [10, 20, 30]; idx = [2]; return t[idx[0]];"), "30");
+    EXPECT_EQ(evaluate("t = [1, 2, 0]; return t[t[t[2]]];"), "2");
+    EXPECT_EQ(evaluate("t = [10, 20]; idx = [1]; t[idx[0]] = 5; return t;"), "[10, 5]");
+    EXPECT_EQ(evaluate("return [[1, 2], [3, 4]];"), "[[1, 2], [3, 4]]");
+    EXPECT_EQ(evaluate("return [[], [[]], [[[1]]]];"), "[[], [[]], [[[1]]]]");
+    EXPECT_EQ(evaluate("return [\n[1,\n2],\n[3]\n];"), "[[1, 2], [3]]");
+    // [[ ]] после строки остаётся байтом строки.
+    EXPECT_EQ(evaluate(R"(s = "abc"; t = [1, 0]; return [s[[2]], s[[t[0]]], s[[t[t[0]]]], t[s[[0]] - 97]];)"),
+        "[99, 98, 97, 1]");
+}
+
+TEST(Parser, TypeWordInParensIsNotAlwaysCast)
+{
+    EXPECT_EQ(evaluate(R"(x = 1.5; if (str(x) == "1.5") return 1; return 0;)"), "1");
+    EXPECT_EQ(evaluate(R"(return (int("5") + 1) * 2;)"), "12");
+    EXPECT_EQ(sourceText("func sum(a, b) { return a + b; }\nfunc main() { return sum(1,\n(int)\"5\"); }"), "6");
+    EXPECT_EQ(evaluate(R"(return (str "%d" 5);)"), "error: expected ')' in script, got integer");
+}
+
+TEST(Parser, DeclarationWordsAreUsualNames)
+{
+    EXPECT_EQ(evaluate("ref = 2; ptr = 3; tab = [1]; tab[0] = 5; return [ref, ptr, tab];"), "[2, 3, [5]]");
+    EXPECT_EQ(evaluate("tab t; ref r; ptr p; t.push(1); return [t, r == null, p == NULL];"), "[[1], 1, 1]");
+}
+
+// После &x строка лежит в разделяемом буфере. Копии не должны делить его с оригиналом.
+TEST(StringIndexing, CopyDoesNotShareReferencedString)
+{
+    const std::string referenced = R"(x = "abc"; p = &x; )";
+    EXPECT_EQ(evaluate(referenced + "y = x; y[[0]] = 'Z'; return [x, y];"), "[abc, Zbc]");
+    EXPECT_EQ(evaluate(referenced + "y = *p; y[[0]] = 'Z'; return [x, y];"), "[abc, Zbc]");
+    EXPECT_EQ(evaluate(referenced + "y = (str)x; y[[0]] = 'Z'; return [x, y];"), "[abc, Zbc]");
+    EXPECT_EQ(evaluate(referenced + "t = [x]; x[[0]] = 'Z'; return [x, t];"), "[Zbc, [abc]]");
+    EXPECT_EQ(evaluate(referenced + "t = [0]; t[0] = x; x[[0]] = 'Z'; return [x, t];"), "[Zbc, [abc]]");
+    EXPECT_EQ(evaluate(referenced + "y = 0; q = &y; *q = x; x[[0]] = 'Z'; return [x, y];"), "[Zbc, abc]");
+    EXPECT_EQ(sourceText(R"(
+        var g;
+        func change(s) { s[[0]] = 'Z'; }
+        func main() { x = "abc"; p = &x; g = x; change(x); g[[1]] = 'Y'; return [x, g]; }
+    )"), "[abc, aYc]");
+
+    sme::Engine engine;
+    auto holder = std::make_shared<Holder>();
+    engine.Bind("obj", holder);
+    ASSERT_FALSE(engine.LoadSource(R"(func main() { x = "old"; p = &x; obj.text = x; x[[0]] = 'Z'; return x; })"));
+    EXPECT_EQ(callValue(engine, "main").CastString(), "Zld");
+    EXPECT_EQ(holder->stored.CastString(), "old");
+}
+
+TEST(StringIndexing, WriteReachesOriginalString)
+{
+    EXPECT_EQ(evaluate(R"(x = "abc"; p = &x; (*p)[[0]] = 'X'; return x;)"), "Xbc");
+    EXPECT_EQ(evaluate(R"(t = ["abc"]; t[0][[0]] = 'X'; t[0][[1]]++; t[0][[2]] += 2; return t;)"), "[Xce]");
+    EXPECT_EQ(evaluate(R"(t = [["abc"]]; t[0][0][[1]] = 'X'; return t;)"), "[[aXc]]");
+    EXPECT_EQ(evaluate(R"(t = ["ab", "cd"]; i = 0; t[i][[i++]] = 'X'; return t;)"), "[Xb, cd]");
+    EXPECT_EQ(sourceText(R"(
+        str g;
+        func last() { g[[2]] = 'Z'; return 1; }
+        func main() {
+            g = "abc";
+            g[[0]] = 'X';
+            g[[1]] += last();
+            ++g[[1]];
+            return g;
+        }
+    )"), "XdZ");
+
+    sme::Engine engine;
+    auto holder = std::make_shared<Holder>();
+    engine.Bind("obj", holder);
+    ASSERT_FALSE(engine.LoadSource("func main() { obj.text[[0]] = 'X'; obj.text[[1]]++; }"));
+    callValue(engine, "main");
+    EXPECT_EQ(holder->stored.CastString(), "Xcc");
+}
+
+TEST(StringIndexing, HostConstantCannotBeChanged)
+{
+    sme::Engine engine;
+    engine.RegisterString("NAME", "abc");
+    const auto error = engine.LoadSource("func main() { NAME[[0]] = 'X'; }");
+    ASSERT_TRUE(error);
+    EXPECT_EQ(error->Code(), sme::error::Code::COMPILATION_INVALID_ASSIGNMENT_TARGET);
+}
+
+TEST(MathLibrary, FractionsKeepTheirSign)
+{
+    EXPECT_EQ(evaluate("return [abs(-3.5), gs_abs(-3.5), abs(2.5), abs(-3)];"), "[3.5, 3.5, 2.5, 3]");
+    EXPECT_EQ(evaluate("return [gs_sgn(0.5), gs_sgn(-0.5), gs_sgn(0.0), gs_sgn(-7)];"), "[1, -1, 0, -1]");
+}
+
+TEST(Variables, TypedLocalStartsWithDefaultValue)
+{
+    EXPECT_EQ(evaluate("int n; n += 1; return n;"), "1");
+    EXPECT_EQ(evaluate("float f; f += 0.5; return f;"), "0.5");
+    EXPECT_EQ(evaluate(R"(str s; s += "abc"; return s;)"), "abc");
+    EXPECT_EQ(evaluate("int a, b = 2, c; return [a, b, c];"), "[0, 2, 0]");
+    EXPECT_EQ(evaluate("var v; return ?v;"), "0");
+    EXPECT_EQ(sourceText(R"(
+        func fill() { tab t; int n; n += 1; t.push(n); return t; }
+        func main() { return [fill(), fill()]; }
+    )"), "[[1], [1]]");
+}
+
+// Блок не создаёт область видимости, поэтому объявление в цикле переменную не обнуляет.
+TEST(Variables, TypedLocalInLoopKeepsValue)
+{
+    EXPECT_EQ(evaluate("for i = 1..3 { int total; total += i; } return total;"), "6");
+}
+
+// Присваивание null не меняет переменную. Для глобальной это делает своя инструкция, не та, что для локальной.
+TEST(Variables, NullDoesNotOverwriteGlobal)
+{
+    sme::Engine engine;
+    ASSERT_FALSE(engine.LoadSource(R"(
+        int number;
+        str text;
+        func nothing() { return; }
+        func main() {
+            number = 5; number = nothing();
+            text = "abc"; text = nothing();
+            return 1;
+        }
+    )"));
+    ASSERT_FALSE(engine.Call("main").error);
+    EXPECT_EQ(globalInt(engine, "number"), 5);
+    EXPECT_EQ(engine.GlobalAt(*engine.FindGlobal("text")).ToString(), "abc");
+}
+
+TEST(Looping, NullLimitIsError)
+{
+    auto result = runSource(R"(
+        func nothing() { return; }
+        func main() {
+            count = 0;
+            unused = [10, 10, 10, 10];
+            for i = 1..nothing() count += 1;
+            return count;
+        }
+    )");
+    ASSERT_TRUE(result.error);
+    EXPECT_EQ(result.error->Code(), sme::error::Code::VM_COMPARISON_EXPECTS_NUMBERS);
+}
+
+TEST(Preprocessor, MacroIsNotExpandedInQuotes)
+{
+    EXPECT_EQ(sourceText("#def A 5\nfunc main() { return ['A', A]; }"), "[65, 5]");
+    EXPECT_EQ(sourceText("#def room 5\nfunc main() { return `room` + room; }"), "room5");
+    EXPECT_EQ(sourceText("#def A 5\nfunc main() { return ['\\'', '\"', A]; }"), "[39, 34, 5]");
+}
+
+TEST(Preprocessor, MacroValueDoesNotStickToNeighbours)
+{
+    EXPECT_EQ(sourceText("#def N -1\nfunc main() { x = 5; return [x-N, -N]; }"), "[6, 1]");
+}
+
+TEST(Preprocessor, NestedConditions)
+{
+    // B не определён: пропускается только #abort, а не остаток файла.
+    EXPECT_EQ(sourceText("#def A 1\n#ifdef A\n#ifdef B\n#abort\nfunc main() { return 1; }"), "1");
+    EXPECT_EQ(sourceText("#def A 1\n#ifdef A\n\n#ifndef B\n#def C 7\nfunc main() { return C; }"), "7");
+    EXPECT_EQ(sourceText("#ifdef A\n#ifndef B\n#def C 7\n#ifndef C\n#def C 8\nfunc main() { return C; }"), "8");
+}
+
+TEST(Preprocessor, DirectivesDoNotShiftLineNumbers)
+{
+    auto divided = runSource("#def A 1\n#def B 2\n#def C 3\nfunc main() {\n  x = 1;\n  return 1 / 0;\n}\n");
+    ASSERT_TRUE(divided.error);
+    EXPECT_EQ(divided.error->Location().line, 6);
+
+    auto skipped = runSource("#ifdef A\n\n#ifdef B\nint skipped;\n#ifndef A\nint used;\nfunc main() {\n  return ;;\n  x = ;\n}\n");
+    ASSERT_TRUE(skipped.error);
+    EXPECT_EQ(skipped.error->Code(), sme::error::Code::PARSE_EXPECTED_EXPRESSION);
+    EXPECT_EQ(skipped.error->Location().line, 9);
+}
+
+TEST(Preprocessor, ByteOrderMarkBeforeDirective)
+{
+    EXPECT_EQ(sourceText("\xEF\xBB\xBF#def A 5\nfunc main() { return A; }"), "5");
+}
+
+TEST(Preprocessor, IncludeLooksNextToCurrentFileFirst)
+{
+    const std::string main = "#include \"part.gs\"\nfunc main() { return part(); }";
+    EXPECT_EQ(runFiles({{"game/main.gs", main},
+        {"game/part.gs", "func part() { return 1; }"}, {"part.gs", "func part() { return 2; }"}}, "game/main.gs"), "1");
+    // Файла рядом нет: остаётся путь как есть, от рабочего каталога.
+    EXPECT_EQ(runFiles({{"game/main.gs", main}, {"part.gs", "func part() { return 2; }"}}, "game/main.gs"), "2");
+    // Из вложенного файла: сначала его каталог, потом каталог главного.
+    EXPECT_EQ(runFiles({{"game/main.gs", "#include \"ui/menu.gs\"\nfunc main() { return part(); }"},
+        {"game/ui/menu.gs", "#include \"part.gs\""},
+        {"game/part.gs", "func part() { return 3; }"}, {"part.gs", "func part() { return 2; }"}}, "game/main.gs"), "3");
+}
+
+TEST(DefaultLibrary, LenRejectsOtherTypes)
+{
+    EXPECT_EQ(evaluate(R"(return [len("abc"), len([1, 2])];)"), "[3, 2]");
+    for (const char* argument : {"5", "1.5", "null"}) {
+        auto result = runSource(std::string("func main() { return len(") + argument + "); }");
+        ASSERT_TRUE(result.error) << argument;
+        EXPECT_EQ(result.error->Code(), sme::error::Code::FUNCTION_ARGUMENTS) << argument;
+    }
+}
+
+TEST(DefaultLibrary, StrexplodeAcceptsStringDelimiter)
+{
+    EXPECT_EQ(evaluate(R"(return strexplode("a,b,c", ",");)"), "[a, b, c]");
+    EXPECT_EQ(evaluate(R"(return strexplode("a,b,c", ',');)"), "[a, b, c]");
+    EXPECT_EQ(evaluate(R"(return strexplode("a::b:c::", "::");)"), "[a, b:c, ]");
+    EXPECT_EQ(evaluate(R"(return strexplode("abc", "");)"), "[abc]");
+}
+
+// call выполняет функцию в новом вызове, но кадр с переменной под ним жив.
+TEST(Reference, LocalIsReachableThroughCall)
+{
+    EXPECT_EQ(sourceText(R"(
+        func inc(p) { *p += 1; }
+        func main() { v = 1; call(&v, gs_fid("inc")); return v; }
+    )"), "2");
+
+    sme::Engine engine;
+    installAll(engine);
+    engine.RegisterFn("read", [](sme::Engine& engine, sme::Arguments args) { return engine.Follow(args[0]); });
+    ASSERT_FALSE(engine.LoadSource(R"(
+        func show(p) { return read(p); }
+        func main() { v = 5; return call(&v, gs_fid("show")); }
+        func make() { local = 1; return &local; }
+        func dangling() { p = make(); return *p; }
+    )"));
+    EXPECT_EQ(callValue(engine, "main").ToInteger(), 5);
+    auto dangling = engine.Call("dangling");
+    ASSERT_TRUE(dangling.error);
+    EXPECT_EQ(dangling.error->Code(), sme::error::Code::VM_DANGLING_REFERENCE);
+}
+
+TEST(Lexer, FloatLiterals)
+{
+    auto literal = [](const char* text) { return runSource(std::string("func main() { return ") + text + "; }"); };
+    EXPECT_EQ(literal("0.1").ToFloat(), 0.1f);
+    EXPECT_EQ(literal("1.").ToFloat(), 1.f);
+    EXPECT_EQ(literal(".5e3").ToFloat(), 500.f);
+    EXPECT_EQ(literal("3.4028235e38").ToFloat(), std::numeric_limits<float>::max());
+    EXPECT_EQ(literal("1e-40").ToFloat(), 1e-40f);
+    EXPECT_EQ(literal("0e-99").ToFloat(), 0.f);
+    for (const char* text : {"1e39", "1e999", "1e-50"}) {
+        auto result = literal(text);
+        ASSERT_TRUE(result.error) << text;
+        EXPECT_EQ(result.error->Code(), sme::error::Code::LEXING_NUMERIC_LITERAL_OUT_OF_RANGE) << text;
+    }
+}
+
+TEST(Lexer, FloatLiteralDoesNotDependOnLocale)
+{
+    struct Comma : std::numpunct<char> {
+        char do_decimal_point() const override { return ','; }
+    };
+    const std::locale previous = std::locale::global(std::locale(std::locale::classic(), new Comma));
+    auto result = runSource("func main() { return 1.5; }");
+    std::locale::global(previous);
+    ASSERT_FALSE(result.error);
+    EXPECT_EQ(result.ToFloat(), 1.5f);
+}
+
+// Читает готовый файл проекта и ничего не создаёт: временный файл параллельные запуски делили бы между собой.
+TEST(FileSystem, ReadToEndKeepsPosition)
+{
+    auto file = sme::MakeStdFileSystem()->Open(std::string(MLN_TESTS_DIR) + "/CMakeLists.txt", sme::files::OpenMode::Read);
+    ASSERT_TRUE(file);
+    const auto size = file->Size();
+    ASSERT_GT(size, 2);
+
+    std::vector<std::byte> buffer(static_cast<size_t>(size) + 1); // на байт больше файла, чтобы чтение дошло до конца
+    EXPECT_EQ(file->Read(buffer), static_cast<size_t>(size));
+    EXPECT_EQ(file->Tell(), size);
+    EXPECT_EQ(file->Size(), size);
+    EXPECT_EQ(file->Read(buffer), 0u);
+    ASSERT_TRUE(file->Seek(size - 2, sme::files::Seek::Set));
+    EXPECT_EQ(file->Read(buffer), 2u);
+}
+
+TEST(FileSystem, DirectoryIsNotFile)
+{
+    EXPECT_FALSE(sme::MakeStdFileSystem()->Open(MLN_TESTS_DIR, sme::files::OpenMode::Read));
+
+    sme::Engine engine;
+    engine.SetFileSystem(sme::MakeStdFileSystem());
+    const auto error = engine.Load(MLN_TESTS_DIR);
+    ASSERT_TRUE(error);
+    EXPECT_EQ(error->Code(), sme::error::Code::PREPROCESSING_FILE_OPEN_FAILED);
 }
 
 // Сьют регистрируется последним, поэтому эти тесты идут после остальных.

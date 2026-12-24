@@ -89,7 +89,7 @@ int main()
         std::cerr << result.error->Message() << '\n';
         return 1;
     }
-    std::cout << result.Value().ToString() << '\n';
+    std::cout << result.Value().CastString() << '\n';
 }
 ```
 
@@ -144,9 +144,9 @@ cmake -S . -B build -DCMAKE_PREFIX_PATH=/path/to/install
 - `Engine::SetConstant` задаёт скалярную неизменяемую константу; регистрируйте её до `Load` / `LoadSource`.
 - `Engine::RegisterInteger` и `Engine::RegisterString` регистрируют целочисленные и строковые константы.
 - `#def` задаёт compile-time константы препроцессора; они не являются глобальными переменными.
-- `Engine::bind` передаёт объект приложения как глобальную переменную скрипта. Для интеграции объект реализует интерфейс `sme::IScriptObject`.
-- `Engine::useFileSystem` позволяет задать файловую систему, используемую для загрузки скриптов и `#include`.
-- `Engine::useLog` подключает логгер для вывода и сообщений движка.
+- `Engine::Bind` передаёт объект приложения как глобальную переменную скрипта. Для интеграции объект реализует интерфейс `sme::IScriptObject`.
+- `Engine::SetFileSystem` позволяет задать файловую систему, используемую для загрузки скриптов и `#include`.
+- `Engine::SetLog` подключает логгер для вывода и сообщений движка.
 - `Engine::LoadSource` загружает исходный код из строки, а `Engine::Load` — из файла.
 - `Engine::Call` вызывает функцию скрипта по имени.
 
@@ -154,7 +154,7 @@ cmake -S . -B build -DCMAKE_PREFIX_PATH=/path/to/install
 переводится на `std::shared_ptr<std::string>`. Таблицы хранятся как разделяемый
 `std::vector<Value>` в `Value` и читаются напрямую, без `Engine`:
 `std::get<sme::TableHandle>(value)->at(index)`. Для разделяемой ссылки на
-отдельное значение используйте `sme::shared(value)`; целевое значение доступно
+отдельное значение используйте `sme::Value::Shared(value)`; целевое значение доступно
 через `*std::get<sme::SharedValue>(link)`. Объекты хоста также используют
 разделяемое RAII-владение, поэтому значения могут безопасно пережить следующий
 вызов и даже уничтожение `Engine`. Явные якоря времени жизни не нужны.

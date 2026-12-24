@@ -76,7 +76,7 @@ enum class Op : uint8_t {
     Typeof,       // r[a] = код типа r[b]; оператор ? компилируется сюда
     LogicAnd,     // r[a] = истина(r[b]) && истина(r[c]); обе стороны уже вычислены, короткой схемы нет
     LogicOr,
-    Stop,         // пауза вызова; resume продолжит со следующей инструкции
+    Stop,         // пауза вызова; resume продолжит со следующей инструкции. Во вложенном вызове — ошибка
     GetChar,      // r[a] = байт строки r[b] по индексу r[c]
     SetChar,      // байт строки r[a] по индексу r[b] = r[c]
     RefGlobal,    // r[a] = &глобал[r[b]]; индекс глобала лежит в регистре, так устроен var(id)
@@ -128,6 +128,7 @@ struct Frame {
 // не смешивая свои кадры с паузой нижнего вызова.
 struct RunState {
     std::vector<Frame> frames;
+    bool paused = false; // стоит на stop и ждёт Resume
 };
 
 struct State
@@ -148,6 +149,13 @@ struct State
     std::string sourceName = "script";
     bool hasRuntimeError = false;
     error::Error::Opt runtimeError;
+
+    // Скрипт выполняется прямо сейчас, а не стоит на stop. Вызов хоста во время паузы
+    // самостоятельный: остановленный скрипт его результата не ждёт.
+    bool Running() const { return !runStack.empty() && !runStack.back().paused; }
+
+    // Локал, на который указывает ссылка. nullptr, если его кадр уже завершился.
+    Value* FindLocal(const LocalReference& reference);
 
     size_t FreshFrameId();
     size_t FreshReferenceId();

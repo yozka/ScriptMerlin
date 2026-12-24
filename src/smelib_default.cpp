@@ -23,6 +23,10 @@ void sme::library::InstallDefault(Engine& engine)
 			engine.RuntimeError(error::Code::FUNCTION_ARGUMENTS, "len expects 1 argument");
 			return Value::Null();
 		}
+		if (!args[0].IsString() && !args[0].IsTable()) {
+			engine.RuntimeError(error::Code::FUNCTION_ARGUMENTS, "len expects a string or a table");
+			return Value::Null();
+		}
 		return Value::Integer(static_cast<int>(args[0].Length()));
 	});
 	
@@ -155,18 +159,18 @@ void sme::library::InstallDefault(Engine& engine)
 		}
 
 		const std::string text = args[0].ToString();
-		const char delimiter = static_cast<char>(args[1].ToInteger());
+		// Разделитель — код символа или строка. Пустая строка ничего не делит.
+		const std::string* given = args[1].AsStringData();
+		const std::string delimiter = given ? *given : std::string(1, static_cast<char>(args[1].ToInteger()));
 		std::vector<Value> parts;
-		std::string piece;
-		for (char character : text) {
-			if (character == delimiter) {
-				parts.emplace_back(piece);
-				piece.clear();
-			} else {
-				piece.push_back(character);
-			}
+		size_t begin = 0;
+		while (!delimiter.empty()) {
+			const size_t end = text.find(delimiter, begin);
+			if (end == std::string::npos) break;
+			parts.push_back(Value::String(text.substr(begin, end - begin)));
+			begin = end + delimiter.size();
 		}
-		parts.emplace_back(piece);
+		parts.push_back(Value::String(text.substr(begin)));
 		return Value::Table(std::move(parts));
 	});
 	

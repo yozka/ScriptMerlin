@@ -13,6 +13,8 @@
 #include <cstdint>
 #include <limits>
 #include <optional>
+#include <string>
+#include <string_view>
 #include <utility>
 
 namespace sme {
@@ -418,6 +420,7 @@ error::Result<Value> Machine::Run(size_t function, Arguments args) {
     for (size_t i = 0; i < supplied; ++i) {
         frame.regs[i] = args[i];
     }
+    const bool nested = _state.Running();
     RunState fresh;
     fresh.frames.push_back(std::move(frame));
     _state.runStack.push_back(std::move(fresh));
@@ -437,6 +440,13 @@ error::Result<Value> Machine::Run(size_t function, Arguments args) {
         return {Value::Null(), std::move(result.error)};
     }
     if (!result.has_value()) {
+        if (nested) {
+            // Вызвавшему скрипту результат нужен сейчас. Если оставить этот вызов на стеке,
+            // результат натива запишется в его кадр, а не в кадр вызвавшего.
+            _state.RecordRuntimeError(error::Code::VM_STOP_IN_NESTED_CALL, "stop is not allowed in a nested call");
+            return {Value::Null(), _state.GetRuntimeError()};
+        }
+        _state.runStack.back().paused = true;
         guard.Keep();
         return Value::Null();
     }
@@ -458,11 +468,13 @@ error::Result<Value> Machine::Resume() {
         }
         void Keep() { active = false; }
     } guard{_state};
+    _state.runStack.back().paused = false;
     auto result = Execute();
     if (result.error) {
         return {Value::Null(), std::move(result.error)};
     }
     if (!result.has_value()) {
+        _state.runStack.back().paused = true;
         guard.Keep();
         return Value::Null();
     }
@@ -475,6 +487,13 @@ void promoteString(Value& value) {
     if (auto* text = std::get_if<std::string>(&value)) {
         value = std::make_shared<std::string>(std::move(*text));
     }
+}
+
+// Значение для другой переменной. После &x строка x лежит в разделяемом буфере. Скопировать
+// указатель на него — значит сделать из двух переменных одну: y[[0]] = 'Z' изменил бы и x.
+Value detached(const Value& value) {
+    if (const auto* text = std::get_if<SharedString>(&value); text && *text) return Value::String(**text);
+    return value;
 }
 
 std::string* mutableStringData(Value& value) {
@@ -547,49 +566,110 @@ Value* Machine::Referenced(const Value& value) {
         }
         return &_state.globals[global->slot].value;
     }
-    const LocalReference& local = std::get<LocalReference>(value);
-    if (_state.runStack.empty() || local.frame >= _state.runStack.back().frames.size()) {
-        _state.RecordRuntimeError(error::Code::VM_DANGLING_REFERENCE, "dangling reference");
-        return nullptr;
-    }
-    Frame& owner = _state.runStack.back().frames[local.frame];
-    if (owner.generation != local.frameGeneration || local.slot >= owner.regs.size()) {
-        _state.RecordRuntimeError(error::Code::VM_DANGLING_REFERENCE, "dangling reference");
-        return nullptr;
-    }
-    return &owner.regs[local.slot];
+    const auto* reference = std::get_if<LocalReference>(&value);
+    Value* local = reference ? _state.FindLocal(*reference) : nullptr;
+    if (!local) _state.RecordRuntimeError(error::Code::VM_DANGLING_REFERENCE, "dangling reference");
+    return local;
 }
 
 namespace {
 
-// Как gso_cast в GS9: формат — строка printf, буфер 127 символов.
-std::string castIntToString(int value, const std::string& format) {
-    char text[128];
-    text[127] = 0;
-    std::snprintf(text, 127, format.empty() ? "%i" : format.c_str(), value);
-    return text;
-}
+enum class NumberFormat { Unsupported, Int, Float };
 
-std::string castFloatToString(float value, const std::string& format) {
-    char text[128];
-    text[127] = 0;
-    std::snprintf(text, 127, format.empty() ? "%f" : format.c_str(), value);
-    return text;
-}
+// Формат каста пишет автор скрипта, а printf и scanf верят ему на слово: %s прочитал бы число
+// как адрес строки, а при чтении записал бы текст поверх int. Поэтому разрешено не больше одного
+// преобразования, и только числового. Возвращает, какое число ждёт формат.
+// reading — формат для scanf, флагов и точности там не бывает. Буква l убирается: числа в скрипте
+// 32-битные, а %lf привычен по printf.
+NumberFormat checkFormat(std::string& format, bool reading) {
+    size_t i = 0;
+    auto skip = [&](std::string_view allowed) {
+        const size_t begin = i;
+        while (i < format.size() && allowed.find(format[i]) != std::string_view::npos) ++i;
+        return i - begin;
+    };
+    auto oneOf = [](std::string_view letters, char letter) { return letters.find(letter) != std::string_view::npos; };
 
-int castStringToInt(const std::string& text, const std::string& format) {
-    int value = 0;
-    std::sscanf(text.c_str(), format.empty() ? "%i" : format.c_str(), &value);
-    return value;
-}
+    NumberFormat kind = NumberFormat::Int;
+    bool found = false;
+    for (; i < format.size(); ++i) {
+        if (format[i] != '%') continue;
+        ++i;
+        if (i < format.size() && format[i] == '%') continue;
+        if (found) return NumberFormat::Unsupported;
+        found = true;
 
-float castStringToFloat(const std::string& text, const std::string& format) {
-    float value = 0.f;
-    std::sscanf(text.c_str(), format.empty() ? "%f" : format.c_str(), &value);
-    return value;
+        const size_t flags = skip(reading ? "0" : "-+ #0");
+        const size_t width = skip("0123456789");
+        const size_t dots = reading ? 0 : skip(".");
+        const size_t precision = dots == 0 ? 0 : skip("0123456789");
+        // Трёх цифр хватает: результат всё равно обрезается до 126 символов.
+        if (flags > 5 || width > 3 || dots > 1 || precision > 3) return NumberFormat::Unsupported;
+        const size_t longs = skip("l");
+        if (i == format.size()) return NumberFormat::Unsupported;
+        if (oneOf("fFeEgGaA", format[i])) kind = NumberFormat::Float;
+        // %c с шириной записал бы при чтении больше одного символа.
+        else if (!oneOf("dixXou", format[i]) &&
+                 !(format[i] == 'c' && (!reading || flags + width == 0))) return NumberFormat::Unsupported;
+        i -= longs;
+        format.erase(i, longs);
+    }
+    return kind;
 }
 
 }  // анонимное пространство имён
+
+// Как gso_cast в GS9: формат — строка printf, буфер 127 символов. kind — вид из Op::Cast:
+// 0 — int, 1 — float, 2 — str. Формат нужен только на границе числа и строки. Число сначала
+// приводится к виду, которого ждёт формат, поэтому (str "%.2f")5 даёт 5.00.
+Value Machine::Cast(uint16_t kind, const Value& value, std::string format) {
+    auto unsupported = [&] {
+        _state.RecordRuntimeError(error::Code::VM_UNSUPPORTED_CAST_FORMAT, "unsupported cast format '" + format + "'");
+        return Value::Null();
+    };
+    const auto* integer = std::get_if<int>(&value);
+    const auto* real = std::get_if<float>(&value);
+    const std::string* text = value.AsStringData();
+
+    if (kind == 2) {
+        if (text) return Value::String(*text);
+        if (!integer && !real && !value.IsNull()) return Value::String(value.CastString());
+        if (format.empty()) format = real ? "%f" : "%i";
+        const NumberFormat expected = checkFormat(format, false);
+        if (expected == NumberFormat::Unsupported) return unsupported();
+        const int whole = integer ? *integer : 0;
+        char buffer[127];
+        if (expected == NumberFormat::Float) {
+            std::snprintf(buffer, sizeof buffer, format.c_str(), real ? static_cast<double>(*real) : static_cast<double>(whole));
+        } else {
+            std::snprintf(buffer, sizeof buffer, format.c_str(), real ? NarrowInt(*real) : whole);
+        }
+        return Value::String(buffer);
+    }
+
+    if (text) {
+        if (format.empty()) format = kind == 0 ? "%i" : "%f";
+        const NumberFormat expected = checkFormat(format, true);
+        if (expected == NumberFormat::Unsupported) return unsupported();
+        if (expected == NumberFormat::Float) {
+            float parsed = 0.f;
+            std::sscanf(text->c_str(), format.c_str(), &parsed);
+            return kind == 0 ? Value::Integer(NarrowInt(parsed)) : Value::Float(parsed);
+        }
+        int parsed = 0;
+        std::sscanf(text->c_str(), format.c_str(), &parsed);
+        return kind == 0 ? Value::Integer(parsed) : Value::Float(static_cast<float>(parsed));
+    }
+
+    if (kind == 0) {
+        if (integer) return Value::Integer(*integer);
+        if (real) return Value::Integer(NarrowInt(*real));
+        const auto* flag = std::get_if<bool>(&value);
+        return Value::Integer(flag && *flag ? 1 : 0);
+    }
+    if (real) return Value::Float(*real);
+    return Value::Float(integer ? static_cast<float>(*integer) : 0.f);
+}
 
 error::Result<Value> Machine::CallTableMethod(const TableHandle& table, std::string_view name, Arguments args)
 {
@@ -634,6 +714,11 @@ error::Result<Value> Machine::CallTableMethod(const TableHandle& table, std::str
 // Один шаг — одна инструкция верхнего кадра. bump двигает ip того кадра,
 // который сейчас сверху: после Call сверху уже другой кадр, поэтому ip
 // вызывающего увеличивают до push. write пишет в текущий верхний кадр.
+// Ошибку возвращает сама инструкция, в которой она возникла, поэтому следующая уже не выполнится:
+// x = 1/0; g = 7; не меняет g. Общей проверки в начале шага нет: она нагружала бы каждую
+// инструкцию, а ошибиться могут немногие. Забытую проверку в Debug поймает ассерт в начале цикла.
+// Он же поймает ошибку из деструктора объекта хоста: проверить её на месте негде, поэтому
+// в Release она дойдёт до ближайшей проверки, не позже Return или Stop.
 error::Result<std::optional<Value>> Machine::Execute() {
     auto pendingError = [&]() -> error::Result<std::optional<Value>> {
         return {std::nullopt, _state.GetRuntimeError()};
@@ -643,6 +728,7 @@ error::Result<std::optional<Value>> Machine::Execute() {
         return pendingError();
     };
     while (true) {
+        SME_ASSERT(!_state.hasRuntimeError, "runtime error left unchecked by an instruction or raised in a host destructor");
         RunState& active = _state.runStack.back();
         if (active.frames.empty()) {
             return failure(error::Code::VM_CALL_STACK_UNDERFLOW, "call stack underflow");
@@ -664,22 +750,33 @@ error::Result<std::optional<Value>> Machine::Execute() {
         case Op::LoadConst: {
             const Constant& constant = chunk.constants[ins.b];
             if (const auto* number = std::get_if<int>(&constant)) frame.regs[ins.a] = Value::Integer(*number);
-            else frame.regs[ins.a] = Materialize(chunk, ins.b);
+            else {
+                frame.regs[ins.a] = Materialize(chunk, ins.b);
+                if (_state.hasRuntimeError) return pendingError();
+            }
             frame.ip++;
             break;
         }
         case Op::Move: {
             // null не затирает регистр. Так a = maybe(0) оставляет прежнее a,
-            // если maybe вернул null.
-            Value incoming = fastReg(frame, ins.b);
-            if (!incoming.IsNull()) {
-                write(ins.a, std::move(incoming));
+            // если maybe вернул null. Целое число здесь, в Copy и в StoreGlobal пишется сразу:
+            // оно не бывает ни null, ни разделяемой строкой, временная копия ему не нужна.
+            const Value& source = fastReg(frame, ins.b);
+            if (const auto* number = std::get_if<int>(&source)) {
+                frame.regs[ins.a] = Value::Integer(*number);
+            } else if (!source.IsNull()) {
+                write(ins.a, detached(source));
             }
             bump();
             break;
         }
         case Op::Copy: {
-            write(ins.a, fastReg(frame, ins.b));
+            const Value& source = fastReg(frame, ins.b);
+            if (const auto* number = std::get_if<int>(&source)) {
+                frame.regs[ins.a] = Value::Integer(*number);
+            } else {
+                write(ins.a, detached(source));
+            }
             bump();
             break;
         }
@@ -690,17 +787,18 @@ error::Result<std::optional<Value>> Machine::Execute() {
             break;
         case Op::StoreGlobal: {
             if (ins.a >= _state.globals.size()) return failure(error::Code::VM_INTERNAL_GLOBAL_FAULT, "internal global fault");
-            Value incoming = fastReg(frame, ins.b);
-            if (!incoming.IsNull()) {
-                _state.globals[ins.a].value = std::move(incoming);
+            const Value& source = fastReg(frame, ins.b);
+            if (const auto* number = std::get_if<int>(&source)) {
+                _state.globals[ins.a].value = Value::Integer(*number);
+            } else if (!source.IsNull()) {
+                _state.globals[ins.a].value = detached(source);
             }
             bump();
             break;
         }
         case Op::Stop:
             if (_state.hasRuntimeError) return pendingError();
-            // ip уже за stop, поэтому stopped() узнаёт паузу по предыдущей инструкции.
-            bump();
+            bump(); // Resume продолжит со следующей инструкции
             return {std::nullopt};
         case Op::Typeof:
             write(ins.a, Value::Integer(fastReg(frame, ins.b).TypeCode()));
@@ -717,6 +815,7 @@ error::Result<std::optional<Value>> Machine::Execute() {
             } else {
                 frame.regs[ins.a] = Binary(ins.op, lhs, rhs);
             }
+            if (_state.hasRuntimeError) return pendingError();
             frame.ip++;
             break;
         }
@@ -729,22 +828,22 @@ error::Result<std::optional<Value>> Machine::Execute() {
             } else {
                 frame.regs[ins.a] = Binary(op, lhs, Value::Integer(imm));
             }
+            if (_state.hasRuntimeError) return pendingError();
             frame.ip++;
             break;
         }
         case Op::Neg: case Op::Not: case Op::BitNot: {
             Value value = fastReg(frame, ins.b);
             write(ins.a, Unary(ins.op, value));
+            if (_state.hasRuntimeError) return pendingError();
             bump();
             break;
         }
         case Op::Jump:
-            if (_state.hasRuntimeError) return pendingError();
             frame.ip = ins.a;
             break;
         case Op::JumpIfFalse:
         case Op::JumpIfTrue: {
-            if (_state.hasRuntimeError) return pendingError();
             bool flag = _state.Truthy(fastReg(frame, ins.a));
             if ((ins.op == Op::JumpIfFalse && !flag) || (ins.op == Op::JumpIfTrue && flag)) {
                 frame.ip = ins.b;
@@ -754,7 +853,6 @@ error::Result<std::optional<Value>> Machine::Execute() {
             break;
         }
         case Op::JumpIfCmpFalse: {
-            if (_state.hasRuntimeError) return pendingError();
             const Value& lhs = fastReg(frame, ins.a);
             const Value& rhs = fastReg(frame, ins.b);
             const Op op = static_cast<Op>(ins.c);
@@ -805,7 +903,6 @@ error::Result<std::optional<Value>> Machine::Execute() {
             break;
         }
         case Op::JumpIfCmpImmFalse: {
-            if (_state.hasRuntimeError) return pendingError();
             const Value& lhs = fastReg(frame, ins.a);
             const Op op = static_cast<Op>(ins.c);
             const int immediate = static_cast<int16_t>(ins.d);
@@ -841,7 +938,6 @@ error::Result<std::optional<Value>> Machine::Execute() {
             break;
         }
         case Op::JumpIfNotLe: {
-            if (_state.hasRuntimeError) return pendingError();
             const Value& lhs = fastReg(frame, ins.a);
             const Value& rhs = fastReg(frame, ins.b);
             if (const auto* left = std::get_if<int>(&lhs); left) {
@@ -859,7 +955,6 @@ error::Result<std::optional<Value>> Machine::Execute() {
             break;
         }
         case Op::IncJumpLe: {
-            if (_state.hasRuntimeError) return pendingError();
             const Value& limit = fastReg(frame, ins.b);
             Value& counter = frame.regs[ins.a];
             if (const auto* left = std::get_if<int>(&counter); left) {
@@ -894,7 +989,6 @@ error::Result<std::optional<Value>> Machine::Execute() {
         }
         case Op::Call:
         case Op::CallNative: {
-            if (_state.hasRuntimeError) return pendingError();
             if (ins.d > 0 && static_cast<size_t>(ins.c) + ins.d > frame.regs.size()) {
                 return failure(error::Code::VM_INTERNAL_ARGUMENT_FAULT, "internal argument fault");
             }
@@ -976,7 +1070,7 @@ error::Result<std::optional<Value>> Machine::Execute() {
         }
         case Op::SetIndex: {
             Value index = fastReg(frame, ins.b);
-            Value value = fastReg(frame, ins.c);
+            Value value = detached(fastReg(frame, ins.c));
             Value object = fastReg(frame, ins.a);
             const auto* slot = std::get_if<int>(&index);
             if (!slot || *slot < 0) return failure(error::Code::VM_INDEX_MUST_BE_NON_NEGATIVE_INT, "index must be a non-negative int");
@@ -991,7 +1085,6 @@ error::Result<std::optional<Value>> Machine::Execute() {
         case Op::GetProp:
         case Op::SetProp:
         case Op::CallMethod: {
-            if (_state.hasRuntimeError) return pendingError();
             const std::string_view name = _state.ConstantString(chunk, ins.op == Op::SetProp ? ins.b : ins.c);
             if (_state.hasRuntimeError) return pendingError();
             Value object = fastReg(frame, ins.op == Op::SetProp ? ins.a : ins.b);
@@ -1018,7 +1111,7 @@ error::Result<std::optional<Value>> Machine::Execute() {
                 break;
             }
             if (ins.op == Op::SetProp) {
-                Value incoming = fastReg(frame, ins.c);
+                Value incoming = detached(fastReg(frame, ins.c));
                 bump();
                 target->SetProperty(_engine, name, incoming);
                 if (_state.hasRuntimeError) {
@@ -1087,7 +1180,7 @@ error::Result<std::optional<Value>> Machine::Execute() {
         }
         case Op::StoreRef: {
             Value ref = fastReg(frame, ins.a);
-            Value incoming = fastReg(frame, ins.b);
+            Value incoming = detached(fastReg(frame, ins.b));
             if (!incoming.IsNull()) {
                 if (ref.IsReference()) {
                     const auto* target = std::get_if<IndexedReference>(&ref);
@@ -1174,52 +1267,13 @@ error::Result<std::optional<Value>> Machine::Execute() {
             break;
         }
         case Op::Cast: {
-            Value value = fastReg(frame, ins.b);
-            std::string format;
-            if (ins.d != 65535) {
-                format = std::string(_state.ConstantString(chunk, ins.d));
-                if (_state.hasRuntimeError) return pendingError();
-            }
-            if (ins.c == 2 && value.IsString()) {
-                write(ins.a, value);
-                bump();
-                break;
-            }
-            if (ins.c == 2) {
-                if (const auto* integerValue = std::get_if<int>(&value)) {
-                    write(ins.a, Value::String(castIntToString(*integerValue, format)));
-                } else if (const auto* realValue = std::get_if<float>(&value)) {
-                    write(ins.a, Value::String(castFloatToString(*realValue, format)));
-                } else if (value.IsNull()) {
-                    write(ins.a, Value::String(castIntToString(0, format)));
-                } else {
-                    write(ins.a, Value::String(value.CastString()));
-                }
-                bump();
-                break;
-            }
-            if (ins.c == 0) {
-                if (const auto* integerValue = std::get_if<int>(&value)) write(ins.a, Value::Integer(*integerValue));
-                else if (const auto* realValue = std::get_if<float>(&value)) {
-                    write(ins.a, Value::Integer(NarrowInt(*realValue)));
-                }
-                else if (const auto* flag = std::get_if<bool>(&value)) write(ins.a, Value::Integer(*flag ? 1 : 0));
-                else if (value.IsString()) {
-                    write(ins.a, Value::Integer(castStringToInt(value.ToString(), format)));
-                } else write(ins.a, Value::Integer(0));
-                bump();
-                break;
-            }
-            if (const auto* realValue = std::get_if<float>(&value)) write(ins.a, Value::Float(*realValue));
-            else if (const auto* integerValue = std::get_if<int>(&value)) write(ins.a, Value::Float(static_cast<float>(*integerValue)));
-            else if (value.IsString()) {
-                write(ins.a, Value::Float(castStringToFloat(value.ToString(), format)));
-            } else write(ins.a, Value::Float(0.f));
+            const std::string_view format = ins.d == 65535 ? std::string_view{} : _state.ConstantString(chunk, ins.d);
+            write(ins.a, Cast(ins.c, fastReg(frame, ins.b), std::string(format)));
+            if (_state.hasRuntimeError) return pendingError();
             bump();
             break;
         }
         case Op::CallName: {
-            if (_state.hasRuntimeError) return pendingError();
             // Имя ищется линейно: сначала скриптовые функции, потом нативы.
             // Нет ни там, ни там — в регистр пишется int 0, не null и не ошибка.
             const std::string_view name = _state.ConstantString(chunk, ins.b);

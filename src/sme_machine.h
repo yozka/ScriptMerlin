@@ -4,6 +4,8 @@
 
 #include <optional>
 #include <span>
+#include <string>
+#include <string_view>
 
 namespace sme {
 
@@ -30,6 +32,7 @@ private:
     Value Materialize(const Chunk& chunk, size_t constant);
     Value Binary(Op op, const Value& lhs, const Value& rhs);
     Value Unary(Op op, const Value& value);
+    Value Cast(uint16_t kind, const Value& value, std::string format);
     bool Equals(const Value& lhs, const Value& rhs);
     int Compare(const Value& lhs, const Value& rhs);
     error::Result<Value> CallTableMethod(const TableHandle& table, std::string_view name, Arguments args);

@@ -44,6 +44,10 @@ struct Expr {
     std::vector<std::unique_ptr<Expr>> kids;
 };
 
+// Вид переменной из объявления int/float/str/tab/ref/ptr/var. От него зависит начальное
+// значение: 0, пустая строка, пустая таблица. У глобала «int x = 1» парсер отвергает.
+enum class GlobalKind { Dynamic, Int, Float, Str, Tab, Ref, Ptr };
+
 // Оператор. Блок не создаёт область видимости: все локалы функции
 // собираются заранее и живут весь вызов. For — цикл i = a .. b,
 // ForC — классический for(;;).
@@ -53,6 +57,7 @@ struct Stmt {
         Var, If, While, For, Do, ForC, Return, Break, Continue, Expr,
         Block, Goto, Label, Stop
     } kind = Kind::Expr;
+    GlobalKind type = GlobalKind::Dynamic; // у Var: тип из объявления
     std::string name;
     std::unique_ptr<Expr> expr;
     std::unique_ptr<Expr> expr2; // конец диапазона for или условие for(;;)
@@ -68,10 +73,6 @@ struct Function {
     std::vector<std::string> params;
     std::vector<std::unique_ptr<Stmt>> body;
 };
-
-// Вид глобала из объявления int/float/str/tab/ref/ptr/var на верхнем уровне.
-// Начальное значение задаёт #def, не «int x = 1» — такой инициализатор парсер отвергает.
-enum class GlobalKind { Dynamic, Int, Float, Str, Tab, Ref, Ptr };
 
 struct GlobalDecl {
     std::string name;
