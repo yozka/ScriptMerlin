@@ -41,6 +41,14 @@ namespace sme
 	{
 	public:
 		using std::vector<Value>::vector;
+		Table() = default;
+		Table(const Table&) = default;
+		Table(Table&&) = default;
+		Table& operator=(const Table&) = default;
+		Table& operator=(Table&&) = default;
+		// Таблицы внутри таблиц освобождаются в цикле. Деструктор внутри деструктора на цепочке
+		// t = [t] из нескольких тысяч уровней переполнил бы стек.
+		~Table();
 	};
 
 	struct LocalReference
@@ -121,6 +129,8 @@ namespace sme
 		
 
 		size_t Length() const;
+		// Таблица выводится вместе с вложенными. [...] вместо таблицы — это она сама внутри себя или
+		// уровень глубже SME_MAX_NESTING_DEPTH. Текст длиннее SME_MAX_STRING_SIZE обрывается.
 		std::string CastString() const;
 	};
 

@@ -54,9 +54,9 @@ const std::unordered_map<std::string, Token::Kind> kKeywords = {
 
 class Lexer {
 public:
-    Lexer(std::string_view source, std::string_view name)
+    Lexer(std::string_view source, const SourceMap& sources)
         : _source(source)
-        , _name(name) {}
+        , _sources(sources) {}
 
     error::Result<std::vector<Token>> Run() {
         if (_source.size() >= 3 &&
@@ -83,18 +83,18 @@ public:
 
 private:
     std::string_view _source;
-    std::string _name;
+    const SourceMap& _sources;
     size_t _pos = 0;
     int _line = 1;
     bool _hasHeld = false;
     Token _held; // токен, отложенный, потому что перед ним стоял перевод строки
     error::Error::Opt _error;
 
+    // Имя файла добавляется здесь: им заканчиваются все сообщения лексера.
     void Report(error::Code code, std::string message, int line) {
         if (!_error) {
-            error::Location location;
-            location.source = _name;
-            location.line = line;
+            error::Location location = _sources.Locate(line);
+            message += " in " + location.source;
             _error.emplace(code, std::move(message), std::move(location));
         }
     }
@@ -164,7 +164,7 @@ private:
                 }
                 if (!closed && ateCode) {
                     Report(error::Code::LEXING_UNTERMINATED_COMMENT,
-                        "unterminated comment in " + _name, start);
+                        "unterminated comment", start);
                 }
                 continue;
             }
@@ -311,7 +311,7 @@ private:
             return eqSuffix(Token::Kind::Pipe, Token::Kind::PipeEq);
         default:
             Report(error::Code::LEXING_UNEXPECTED_CHARACTER,
-                std::string("unexpected character '") + c + "' in " + _name, line);
+                std::string("unexpected character '") + c + "'", line);
             return Invalid();
         }
     }
@@ -363,7 +363,7 @@ private:
             }
             if (digits.empty()) {
                 Report(error::Code::LEXING_HEX_LITERAL_WITHOUT_DIGITS,
-                    "hex literal has no digits in " + _name, line);
+                    "hex literal has no digits", line);
                 return Invalid();
             }
             uint32_t value = 0;
@@ -381,7 +381,7 @@ private:
             }
             if (outOfRange) {
                 Report(error::Code::LEXING_INTEGER_OUT_OF_RANGE,
-                    "integer literal out of range in " + _name, line);
+                    "integer literal out of range", line);
                 return Invalid();
             }
             Token token = At(line, Token::Kind::Int);
@@ -405,12 +405,12 @@ private:
             }
             if (bits == 0) {
                 Report(error::Code::LEXING_BINARY_LITERAL_WITHOUT_DIGITS,
-                    "binary literal has no digits in " + _name, line);
+                    "binary literal has no digits", line);
                 return Invalid();
             }
             if (outOfRange) {
                 Report(error::Code::LEXING_INTEGER_OUT_OF_RANGE,
-                    "integer literal out of range in " + _name, line);
+                    "integer literal out of range", line);
                 return Invalid();
             }
             Token token = At(line, Token::Kind::Int);
@@ -436,7 +436,7 @@ private:
             if (Peek() == '+' || Peek() == '-') text.push_back(Get());
             if (!std::isdigit(static_cast<unsigned char>(Peek()))) {
                 Report(error::Code::LEXING_EXPONENT_WITHOUT_DIGITS,
-                    "exponent has no digits in " + _name, line);
+                    "exponent has no digits", line);
                 return Invalid();
             }
             while (std::isdigit(static_cast<unsigned char>(Peek()))) {
@@ -448,7 +448,7 @@ private:
         if (isFloat) {
             if (!ReadFloat(text, token.floatValue)) {
                 Report(error::Code::LEXING_NUMERIC_LITERAL_OUT_OF_RANGE,
-                    "numeric literal out of range in " + _name, line);
+                    "numeric literal out of range", line);
                 return Invalid();
             }
         } else {
@@ -456,7 +456,7 @@ private:
             const auto [end, status] = std::from_chars(text.data(), text.data() + text.size(), value, 10);
             if (status != std::errc{} || end != text.data() + text.size()) {
                 Report(error::Code::LEXING_NUMERIC_LITERAL_OUT_OF_RANGE,
-                    "numeric literal out of range in " + _name, line);
+                    "numeric literal out of range", line);
                 return Invalid();
             }
             if (value == 2147483648LL) {
@@ -464,7 +464,7 @@ private:
                 token.text = "2147483648";
             } else if (value < std::numeric_limits<int>::min() || value > std::numeric_limits<int>::max()) {
                 Report(error::Code::LEXING_INTEGER_OUT_OF_RANGE,
-                    "integer literal out of range in " + _name, line);
+                    "integer literal out of range", line);
                 return Invalid();
             } else {
                 token.intValue = static_cast<int>(value);
@@ -477,14 +477,14 @@ private:
         Get();
         if (Eof() || Peek() == '\n') {
             Report(error::Code::LEXING_UNTERMINATED_CHARACTER,
-                "unterminated character in " + _name, line);
+                "unterminated character", line);
             return Invalid();
         }
         char value = Get();
         if (value == '\\') {
             if (Eof()) {
                 Report(error::Code::LEXING_UNTERMINATED_CHARACTER,
-                    "unterminated character in " + _name, line);
+                    "unterminated character", line);
                 return Invalid();
             }
             char esc = Get();
@@ -500,7 +500,7 @@ private:
         }
         if (Peek() != '\'') {
             Report(error::Code::LEXING_UNTERMINATED_CHARACTER,
-                "unterminated character in " + _name, line);
+                "unterminated character", line);
             return Invalid();
         }
         Get();
@@ -516,13 +516,13 @@ private:
             char c = Get();
             if (c == '\n') {
                 Report(error::Code::LEXING_UNTERMINATED_STRING,
-                    "unterminated string in " + _name, line);
+                    "unterminated string", line);
                 return Invalid();
             }
             if (c == '\\') {
                 if (Eof()) {
                     Report(error::Code::LEXING_UNTERMINATED_STRING,
-                        "unterminated string in " + _name, line);
+                        "unterminated string", line);
                     return Invalid();
                 }
                 char esc = Get();
@@ -541,7 +541,7 @@ private:
         }
         if (Peek() != quote) {
             Report(error::Code::LEXING_UNTERMINATED_STRING,
-                "unterminated string in " + _name, line);
+                "unterminated string", line);
             return Invalid();
         }
         Get();
@@ -553,8 +553,8 @@ private:
 
 }  // анонимное пространство имён
 
-error::Result<std::vector<Token>> lex(std::string_view source, std::string_view name) {
-    return Lexer(source, name).Run();
+error::Result<std::vector<Token>> lex(std::string_view source, const SourceMap& sources) {
+    return Lexer(source, sources).Run();
 }
 
 }  // пространство имён sme

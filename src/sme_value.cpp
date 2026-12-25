@@ -1,8 +1,8 @@
 #include "sme/sme_value.h"
 #include "sme_assert.h"
+#include "sme_number.h"
 
 #include <algorithm>
-#include <sstream>
 #include <utility>
 
 namespace sme
@@ -10,51 +10,81 @@ namespace sme
 	namespace
 	{
 
-		std::string render(const Value& value, std::vector<const Table*>& seen)
+		// Текст всего, кроме таблицы.
+		std::string renderScalar(const Value& value)
 		{
 			if (std::holds_alternative<std::monostate>(value) ||
 				std::holds_alternative<std::nullptr_t>(value)) {
 				return "null";
 			}
 			if (const auto* integer = std::get_if<int>(&value)) return std::to_string(*integer);
-			if (const auto* real = std::get_if<float>(&value)) {
-				std::ostringstream out;
-				out << *real;
-				return out.str();
-			}
+			if (const auto* real = std::get_if<float>(&value)) return FloatText(*real);
 			if (const auto* boolean = std::get_if<bool>(&value)) return *boolean ? "true" : "false";
 			if (const auto* text = std::get_if<std::string>(&value)) return *text;
 			if (const auto* text = std::get_if<SharedString>(&value)) return *text ? **text : "invalid";
-			if (std::holds_alternative<SharedValue>(value) ||
-				std::holds_alternative<LocalReference>(value) ||
-				std::holds_alternative<GlobalReference>(value) ||
-				std::holds_alternative<IndexedReference>(value)) {
-				return "ref";
+			if (value.IsReference()) return "ref";
+			return value.IsObject() ? "object" : "invalid";
+		}
+
+		// Дописывает таблицу в out. Таблица, на которую ссылаются дважды, дважды попадает и в текст:
+		// t = [t, t] удваивает его каждый раз, поэтому за пределом длины вывод прекращается.
+		void renderTable(const Table& table, std::string& out, std::vector<const Table*>& seen)
+		{
+			if (seen.size() == SME_MAX_NESTING_DEPTH || std::find(seen.begin(), seen.end(), &table) != seen.end()) {
+				out += "[...]";
+				return;
 			}
-			if (const auto* object = std::get_if<Handle>(&value)) return *object ? "object" : "invalid";
-			
-			const TableHandle& table = std::get<TableHandle>(value);
-			if (!table) return "invalid";
-			if (std::find(seen.begin(), seen.end(), table.get()) != seen.end()) return "[...]";
-			
-			seen.push_back(table.get());
-			std::string result = "[";
-			for (size_t i = 0; i < table->size(); ++i) {
-				if (i != 0) result += ", ";
-				result += render((*table)[i], seen);
+			seen.push_back(&table);
+			out += "[";
+			for (size_t i = 0; i < table.size() && out.size() <= SME_MAX_STRING_SIZE; ++i) {
+				if (i != 0) out += ", ";
+				if (table[i].IsTable()) renderTable(*std::get<TableHandle>(table[i]), out, seen);
+				else out += renderScalar(table[i]);
 			}
-			result += "]";
+			out += "]";
 			seen.pop_back();
-			return result;
 		}
 	}
 	//------
 
 
+	Table::~Table()
+	{
+		const auto nested = [](const Value& value) {
+			return std::holds_alternative<TableHandle>(value) || std::holds_alternative<IndexedReference>(value) ||
+				std::holds_alternative<SharedValue>(value);
+		};
+		// Очередь на освобождение — сама эта таблица. Если вложенной таблицей больше никто не владеет,
+		// всё, что вложено в неё, переезжает сюда, и её деструктору спускаться уже некуда.
+		while (!empty()) {
+			if (!nested(back())) {
+				pop_back();
+				continue;
+			}
+			Value last = std::move(back());
+			pop_back();
+			if (auto* link = std::get_if<SharedValue>(&last)) {
+				if (link->use_count() == 1) push_back(std::move(**link));
+				continue;
+			}
+			auto* table = std::get_if<TableHandle>(&last);
+			if (auto* reference = std::get_if<IndexedReference>(&last)) table = &reference->container;
+			if (!table || table->use_count() != 1) continue;
+			for (Value& item : **table) {
+				if (nested(item)) push_back(std::move(item));
+			}
+			(*table)->clear();
+		}
+	}
+
+
 	std::string Value::CastString() const
 	{
+		if (!IsTable()) return renderScalar(*this);
+		std::string text;
 		std::vector<const sme::Table*> seen;
-		return render(*this, seen);
+		renderTable(*std::get<TableHandle>(*this), text, seen);
+		return text;
 	}
 
 

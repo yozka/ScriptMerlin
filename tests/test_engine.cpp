@@ -20,10 +20,12 @@
 #include <iomanip>
 #include <iostream>
 #include <limits>
+#include <clocale>
 #include <locale>
 #include <memory>
 #include <span>
 #include <string>
+#include <string_view>
 #include <type_traits>
 #include <unordered_map>
 #include <utility>
@@ -2093,6 +2095,31 @@ std::string runFiles(std::unordered_map<std::string, std::string> files, const s
     return callValue(engine, "main").CastString();
 }
 
+// Ошибка загрузки main.gs, а если он загрузился — вызова function.
+sme::error::Error::Opt failFiles(std::unordered_map<std::string, std::string> files, std::string_view function = "main") {
+    sme::Engine engine;
+    installAll(engine);
+    engine.SetFileSystem(std::make_shared<MemoryFileSystem>(std::move(files)));
+    if (auto error = engine.Load("main.gs")) return error;
+    return engine.Call(function).error;
+}
+
+std::string place(const sme::error::Error::Opt& error) {
+    if (!error) return "no error";
+    return error->Location().source + ":" + std::to_string(error->Location().line);
+}
+
+// Весь стек одной строкой: "main.gs:4 main, inc.gs:2 half".
+std::string stackText(const sme::error::Error::Opt& error) {
+    std::string text;
+    if (!error) return text;
+    for (const sme::error::StackFrame& frame : error->Stack()) {
+        if (!text.empty()) text += ", ";
+        text += frame.source + ":" + std::to_string(frame.line) + " " + frame.function;
+    }
+    return text;
+}
+
 }  // анонимное пространство имён
 
 // Формат приходит из скрипта, а printf и scanf ему верят: %s прочитал бы число как адрес,
@@ -2208,6 +2235,95 @@ TEST(Stop, PausedCallsResumeFromTheLast)
     EXPECT_TRUE(engine.IsStopped());
     EXPECT_EQ(engine.Resume().ToInteger(), 1);
     EXPECT_FALSE(engine.IsStopped());
+}
+
+TEST(Stop, CancelDropsPausedCall)
+{
+    const int alive = TStruct::alive;
+    sme::Engine engine;
+    engine.RegisterFactory("Item", [](sme::Engine&, std::span<const sme::Value>) { return std::make_shared<TStruct>(); });
+    ASSERT_FALSE(engine.LoadSource(R"(
+        int g;
+        func main() { item = newobj<Item>(); t = [item]; g = 5; stop; g = 6; return 1; }
+        func get() { return g; }
+    )"));
+    EXPECT_FALSE(engine.Cancel()); // отменять ещё нечего
+
+    ASSERT_FALSE(engine.Call("main").error);
+    ASSERT_TRUE(engine.IsStopped());
+    EXPECT_EQ(TStruct::alive, alive + 1);
+    EXPECT_TRUE(engine.Cancel());
+    EXPECT_FALSE(engine.IsStopped());
+    EXPECT_FALSE(engine.Cancel());
+    EXPECT_EQ(TStruct::alive, alive);                    // локальные переменные освобождены
+    EXPECT_EQ(callValue(engine, "get").ToInteger(), 5);  // глобальные остались, код после stop не выполнялся
+
+    ASSERT_FALSE(engine.Call("main").error);
+    ASSERT_TRUE(engine.Cancel());
+    ASSERT_FALSE(engine.LoadSource("func main() { return 3; }"));
+    EXPECT_EQ(callValue(engine, "main").ToInteger(), 3);
+}
+
+TEST(Stop, CancelStartsFromTheLast)
+{
+    sme::Engine engine;
+    engine.RegisterFn("cancel", [](sme::Engine& self, sme::Arguments) { return sme::Value::Integer(self.Cancel() ? 1 : 0); });
+    ASSERT_FALSE(engine.LoadSource(R"(
+        func first() { stop; return 1; }
+        func second() { stop; return 2; }
+        func running() { return 10 + cancel(); }
+    )"));
+    ASSERT_FALSE(engine.Call("first").error);
+    ASSERT_FALSE(engine.Call("second").error);
+    EXPECT_EQ(callValue(engine, "running").ToInteger(), 10); // пока скрипт выполняется, вызовы под ним не отменить
+    EXPECT_TRUE(engine.Cancel());
+    EXPECT_TRUE(engine.IsStopped());
+    EXPECT_EQ(engine.Resume().ToInteger(), 1);
+    EXPECT_FALSE(engine.IsStopped());
+
+    ASSERT_FALSE(engine.Call("first").error);
+    ASSERT_FALSE(engine.Call("second").error);
+    int cancelled = 0;
+    while (engine.Cancel()) ++cancelled;
+    EXPECT_EQ(cancelled, 2);
+    EXPECT_FALSE(engine.IsStopped());
+}
+
+// При отмене разрушаются объекты хоста, и их деструкторы могут снова обратиться к движку.
+TEST(Stop, HostDestructorMayUseEngineDuringCancel)
+{
+    class UsesEngine : public Holder {
+    public:
+        UsesEngine(sme::Engine& engine, std::string& log) : _engine(engine), _log(log) {}
+        ~UsesEngine() override
+        {
+            _log += callValue(_engine, "seven").CastString();
+            _engine.RuntimeError(sme::error::Code::VM_EXECUTION_FAILURE, "destroyed");
+        }
+
+    private:
+        sme::Engine& _engine;
+        std::string& _log;
+    };
+    std::string log;
+    sme::Engine engine;
+    engine.RegisterFactory("Item", [&log](sme::Engine& owner, std::span<const sme::Value>) {
+        return std::make_shared<UsesEngine>(owner, log);
+    });
+    ASSERT_FALSE(engine.LoadSource(R"(
+        func below() { stop; return 5; }
+        func above() { item = newobj<Item>(); stop; return 6; }
+        func seven() { return 7; }
+    )"));
+    ASSERT_FALSE(engine.Call("below").error);
+    ASSERT_FALSE(engine.Call("above").error);
+    EXPECT_TRUE(engine.Cancel());
+    EXPECT_EQ(log, "7");
+
+    // Ошибка из деструктора относится к отменённому вызову, а не к тому, что ждёт под ним.
+    const auto resumed = engine.Resume();
+    ASSERT_FALSE(resumed.error) << resumed.error->Message();
+    EXPECT_EQ(resumed.ToInteger(), 5);
 }
 
 TEST(RuntimeError, NothingRunsAfterError)
@@ -2565,6 +2681,11 @@ TEST(Preprocessor, DirectivesDoNotShiftLineNumbers)
     EXPECT_EQ(skipped.error->Location().line, 9);
 }
 
+TEST(Preprocessor, DirectivesAllowTabsAndWindowsLineEnds)
+{
+    EXPECT_EQ(sourceText("\t#def A\t5\t\r\n#ifdef\tA\r\n \t#def B 2 \r\n#ifndef\tA\t\r\n#def B 3\r\nfunc main() { return A + B; }\r\n"), "7");
+}
+
 TEST(Preprocessor, ByteOrderMarkBeforeDirective)
 {
     EXPECT_EQ(sourceText("\xEF\xBB\xBF#def A 5\nfunc main() { return A; }"), "5");
@@ -2581,6 +2702,101 @@ TEST(Preprocessor, IncludeLooksNextToCurrentFileFirst)
     EXPECT_EQ(runFiles({{"game/main.gs", "#include \"ui/menu.gs\"\nfunc main() { return part(); }"},
         {"game/ui/menu.gs", "#include \"part.gs\""},
         {"game/part.gs", "func part() { return 3; }"}, {"part.gs", "func part() { return 2; }"}}, "game/main.gs"), "3");
+}
+
+TEST(ErrorLocation, RuntimeErrorNamesIncludedFile)
+{
+    const auto error = failFiles({
+        {"main.gs", "#include \"inc.gs\"\n\nfunc main() {\n  return half(0);\n}\n"},
+        {"inc.gs", "\nfunc half(x) {\n  y = 1;\n  return y / x;\n}\n"}});
+    EXPECT_EQ(place(error), "inc.gs:4");
+    EXPECT_EQ(stackText(error), "main.gs:4 main, inc.gs:4 half");
+    ASSERT_TRUE(error);
+    EXPECT_TRUE(error->Location().instruction);
+}
+
+TEST(ErrorLocation, LoadErrorNamesIncludedFile)
+{
+    struct Case { const char* included; const char* place; const char* message; };
+    for (const Case& item : {
+        Case{"func a() {\n\n  x = \"abc;\n}\n", "inc.gs:3", "unterminated string in inc.gs"},
+        Case{"func a() {\n  x = ;\n}\n", "inc.gs:2", "expected expression in inc.gs, got ';'"},
+        Case{"\nfunc a() {\n  break;\n}\n", "inc.gs:3", "break outside of a loop"},
+        Case{"\n\n#def A 99999999999\n", "inc.gs:3", "invalid define 'A': integer literal out of range in inc.gs"},
+        // Вторая main стоит в главном файле.
+        Case{"\nfunc main() { }\n", "main.gs:3", "duplicate function 'main'"}}) {
+        const auto error = failFiles({{"main.gs", "#include \"inc.gs\"\n\nfunc main() { }\n"}, {"inc.gs", item.included}});
+        ASSERT_TRUE(error) << item.included;
+        EXPECT_EQ(place(error), item.place) << item.included;
+        EXPECT_EQ(error->Message(), item.message);
+    }
+}
+
+// После #include строки снова считаются в том файле, где он стоит.
+TEST(ErrorLocation, EveryFileCountsItsOwnLines)
+{
+    const std::unordered_map<std::string, std::string> files{
+        {"main.gs",
+            "#include \"empty.gs\"\n"
+            "#include \"tail.gs\"\n"
+            "#include \"twice.gs\"\n"
+            "#include \"twice.gs\"\n"
+            "#ifdef NO\n"
+            "#include \"skipped.gs\"\n"
+            "#ifndef NO\n"
+            "\n"
+            "#include \"outer.gs\"\n"
+            "func last() {\n"
+            "  return 1 / 0;\n"
+            "}\n"},
+        {"empty.gs", ""},
+        {"tail.gs", "\nfunc tail() { return 1 / 0; }"}, // в конце нет перевода строки
+        {"twice.gs", "func twice() {\n  return 1 / 0;\n}\n"},
+        {"skipped.gs", "\n\n\n"},
+        {"outer.gs", "#include \"inner.gs\"\n\nfunc outer() { return 1 / 0; }\n"},
+        {"inner.gs", "\n\n\nfunc inner() { return 1 / 0; }\n"}};
+    EXPECT_EQ(place(failFiles(files, "tail")), "tail.gs:2");
+    EXPECT_EQ(place(failFiles(files, "twice")), "twice.gs:2");
+    EXPECT_EQ(place(failFiles(files, "inner")), "inner.gs:4");
+    EXPECT_EQ(place(failFiles(files, "outer")), "outer.gs:3");
+    EXPECT_EQ(place(failFiles(files, "last")), "main.gs:11");
+    // Такой функции нет, поэтому и строки нет: остаётся имя главного файла.
+    EXPECT_EQ(place(failFiles(files, "nothing")), "main.gs:0");
+}
+
+TEST(ErrorLocation, UnfinishedTextEndsInTheRightFile)
+{
+    const auto open = failFiles({{"main.gs", "func main() {\n#include \"inc.gs\"\n"}, {"inc.gs", "x = 1;\n"}});
+    EXPECT_EQ(place(open), "main.gs:3");
+
+    // #abort обрывает весь текст, поэтому он кончается во включённом файле.
+    const auto aborted = failFiles({{"main.gs", "#include \"inc.gs\"\nfunc main() { }\n"},
+        {"inc.gs", "func a() {\n  x = 1;\n#abort\n}\n"}});
+    EXPECT_EQ(place(aborted), "inc.gs:4");
+}
+
+TEST(ErrorLocation, LinesBeyond65535)
+{
+    const std::string far(70000, '\n');
+    for (const char* body : {"return 1 / 0;", "break;", "x = ;", "x = @;"}) {
+        const auto result = runSource(far + "func main() {\n  " + body + "\n}\n");
+        ASSERT_TRUE(result.error) << body;
+        EXPECT_EQ(result.error->Location().line, 70002) << body;
+    }
+    const auto error = failFiles({{"main.gs", "#include \"long.gs\"\nfunc main() { return far(); }\n"},
+        {"long.gs", far + "func far() { return 1 / 0; }\n"}});
+    EXPECT_EQ(stackText(error), "main.gs:2 main, long.gs:70001 far");
+}
+
+// Кадр, на котором кончился предел, ещё ничего не выполнил: у него строка первой инструкции.
+TEST(ErrorLocation, RecursionLimitHasLine)
+{
+    const auto result = runSource("func main() {\n  x = 1;\n  return main();\n}\n");
+    ASSERT_TRUE(result.error);
+    EXPECT_EQ(result.error->Code(), sme::error::Code::VM_RECURSION_DEPTH_EXCEEDED);
+    EXPECT_EQ(result.error->Location().line, 2);
+    ASSERT_FALSE(result.error->Stack().empty());
+    EXPECT_EQ(result.error->Stack().front().line, 3);
 }
 
 TEST(DefaultLibrary, LenRejectsOtherTypes)
@@ -2640,16 +2856,78 @@ TEST(Lexer, FloatLiterals)
     }
 }
 
+namespace {
+
+// Русская локаль для C и C++, какую приложение включает ради своего текста: 1 234,5. Потом возвращает прежнюю.
+class RussianLocale {
+public:
+    RussianLocale() : _previousC(std::setlocale(LC_ALL, nullptr))
+    {
+        struct Comma : std::numpunct<char> {
+            char do_decimal_point() const override { return ','; }
+            char do_thousands_sep() const override { return ' '; }
+            std::string do_grouping() const override { return "\3"; }
+        };
+        _previousCpp = std::locale::global(std::locale(std::locale::classic(), new Comma));
+        for (const char* name : {"ru_RU.UTF-8", "ru_RU.utf8", "ru-RU.UTF-8", "de_DE.UTF-8", "de_DE.utf8"}) {
+            if (std::setlocale(LC_ALL, name)) break;
+        }
+    }
+    ~RussianLocale()
+    {
+        std::locale::global(_previousCpp);
+        std::setlocale(LC_ALL, _previousC.c_str());
+    }
+    // Есть ли в системе подходящая локаль. Для C++ она своя, а для C берётся системная.
+    static bool HasComma() { return std::string_view(std::localeconv()->decimal_point) == ","; }
+
+private:
+    std::string _previousC;
+    std::locale _previousCpp;
+};
+
+}  // анонимное пространство имён
+
 TEST(Lexer, FloatLiteralDoesNotDependOnLocale)
 {
-    struct Comma : std::numpunct<char> {
-        char do_decimal_point() const override { return ','; }
-    };
-    const std::locale previous = std::locale::global(std::locale(std::locale::classic(), new Comma));
-    auto result = runSource("func main() { return 1.5; }");
-    std::locale::global(previous);
+    const RussianLocale locale;
+    const auto result = runSource("func main() { return 1.5; }");
     ASSERT_FALSE(result.error);
     EXPECT_EQ(result.ToFloat(), 1.5f);
+}
+
+TEST(Locale, NumbersKeepPoint)
+{
+    const std::pair<const char*, const char*> cases[] = {
+        {"1.5", "1.5"}, {"[1.5, 1234567.0, 100000.0]", "[1.5, 1.23457e+06, 100000]"},
+        {"(str)1.5", "1.500000"}, {"\"a\" + 1.5", "a1.5"}, {"(str)1234567", "1234567"},
+        {"(str \"%e\")1234.5", "1.234500e+03"}, {"(str \"%6.1f|%%\")1.5", "   1.5|%"}, {"(str \"%#.0f\")5.0", "5."},
+        // Запятые из самого формата остаются запятыми.
+        {"(str \"x, %.1f, y\")2.5", "x, 2.5, y"}, {"(str \"%.0f, ok\")5.0", "5, ok"}, {"(str \"%%,%-5.1f,\")2.5", "%,2.5  ,"},
+        {"(float)\"1.5\"", "1.5"}, {"(float)\"-1.5e2,7\"", "-150"}, {"(float)\"1,5\"", "1"}, {"(int \"%f\")\"7.9\"", "7"},
+        {"(float \"a,%f\")\"a,1.5\"", "1.5"}, {"(float \"a.%3f\")\"a.1.55\"", "1.5"}, {"(float \"a,%f\")\"a.1.5\"", "0"}};
+    for (const auto& [expression, expected] : cases) {
+        EXPECT_EQ(evaluate(std::string("return ") + expression + ";"), expected) << expression;
+    }
+
+    const RussianLocale locale;
+    if (!locale.HasComma()) GTEST_SKIP() << "в системе нет локали с запятой в дробных числах";
+    for (const auto& [expression, expected] : cases) {
+        EXPECT_EQ(evaluate(std::string("return ") + expression + ";"), expected) << expression;
+    }
+}
+
+// В UTF-8 на macOS функции вроде std::toupper и std::isspace принимают байты русских букв за отдельные символы.
+TEST(Locale, RussianTextIsNotDamaged)
+{
+    auto check = [] {
+        EXPECT_EQ(evaluate("return strupr(\"привет, Рх, abc\");"), "привет, Рх, ABC");
+        EXPECT_EQ(evaluate("return strlwr(\"ПРИВЕТ, Рх, ABC\");"), "ПРИВЕТ, Рх, abc");
+        EXPECT_EQ(sourceText("#def ЦЕХ Р\n#def A страх\nfunc main() { Р = 7; страх = 8; return [ЦЕХ, A]; }"), "[7, 8]");
+    };
+    check();
+    const RussianLocale locale;
+    check();
 }
 
 // Читает готовый файл проекта и ничего не создаёт: временный файл параллельные запуски делили бы между собой.
@@ -2678,6 +2956,400 @@ TEST(FileSystem, DirectoryIsNotFile)
     const auto error = engine.Load(MLN_TESTS_DIR);
     ASSERT_TRUE(error);
     EXPECT_EQ(error->Code(), sme::error::Code::PREPROCESSING_FILE_OPEN_FAILED);
+}
+
+namespace {
+
+std::string repeat(std::string_view text, size_t count) {
+    std::string result;
+    result.reserve(text.size() * count);
+    while (count-- > 0) result += text;
+    return result;
+}
+
+void expectError(const std::string& body, sme::error::Code code) {
+    const auto result = runSource("func main() { " + body + " }");
+    ASSERT_TRUE(result.error) << body.substr(0, 80);
+    EXPECT_EQ(result.error->Code(), code) << body.substr(0, 80) << ": " << result.error->Message();
+}
+
+}  // анонимное пространство имён
+
+// Пределы приходят из CMake, поэтому тесты считают от SME_MAX_*, а не от готовых чисел.
+TEST(Limits, NestingBeyondLimitIsLoadError)
+{
+    // Конструкция вкладывается сама в себя: начало повторяется, потом середина, потом повторяется конец.
+    struct Nested {
+        const char* open;
+        const char* middle;
+        const char* close;
+    };
+    const Nested expressions[] = {
+        {"(", "1", ")"}, {"[ ", "1", " ]"}, {"{", "1", "}"}, {"f(", "1", ")"}, {"t[", "0", "]"},
+        {"newobj<T>(", "1", ")"}, {"- ", "1", ""}, {"(int)", "1", ""}, {"++", "x", ""}, {"x = ", "1", ""},
+        {"x ? 1 : ", "1", ""}, {"x ? ", "1", " : 0"}, {"1 || 2 && (", "1", ")"}, {"", "1", " + x"}, {"", "x", " && x"},
+        {"", "t", "[0]"}, {"", "s", "[[0]]"}, {"", "t", ".a"}, {"", "f", "()"}, {"", "x", "++"}};
+    const Nested statements[] = {
+        {"{ ", "x = 1;", " }"}, {"if (x) { ", "x = 1;", " }"}, {"if (x) ", "x = 1;", ""},
+        {"if (x) { } else { ", "x = 1;", " }"}, {"while (x) { ", "x = 0;", " }"}, {"do { ", "x = 0;", " } while (x);"},
+        {"for i = 1 .. 2 { ", "x = 1;", " }"}, {"for (i = 0; i < 2; i++) { ", "x = 1;", " }"}};
+
+    auto check = [](const Nested& nested, const char* prefix, const char* suffix) {
+        auto load = [&](size_t levels) {
+            sme::Engine engine;
+            installAll(engine);
+            return engine.LoadSource("func main() { x = 1; t = [1]; s = \"a\";\n" + std::string(prefix) +
+                repeat(nested.open, levels) + nested.middle + repeat(nested.close, levels) + suffix + "\n}");
+        };
+        // ++++x и f()() языком не разрешены, но и в них до предела ошибка своя.
+        const auto shallow = load(SME_MAX_NESTING_DEPTH / 4);
+        EXPECT_FALSE(shallow && shallow->Code() == sme::error::Code::PARSE_NESTING_TOO_DEEP) << nested.open << nested.close;
+        for (size_t levels : {SME_MAX_NESTING_DEPTH + 1, SME_MAX_NESTING_DEPTH * 20}) {
+            const auto error = load(levels);
+            ASSERT_TRUE(error) << nested.open << nested.close << " x" << levels;
+            EXPECT_EQ(error->Code(), sme::error::Code::PARSE_NESTING_TOO_DEEP) << nested.open << nested.close << ": " << error->Message();
+            EXPECT_EQ(error->Location().line, 2) << nested.open << nested.close;
+            EXPECT_NE(error->Message().find(std::to_string(SME_MAX_NESTING_DEPTH)), std::string::npos) << error->Message();
+        }
+    };
+    for (const Nested& nested : expressions) check(nested, "y = ", ";");
+    for (const Nested& nested : statements) check(nested, "", "");
+
+    // Скобки и цепочка операторов внутри них складываются, хотя по отдельности каждая в пределах.
+    const size_t part = SME_MAX_NESTING_DEPTH * 3 / 4;
+    expectError("y = " + repeat("(", part) + "1" + repeat(" + 1", part) + repeat(")", part) + ";",
+        sme::error::Code::PARSE_NESTING_TOO_DEEP);
+}
+
+TEST(Limits, NestingWithinLimitWorks)
+{
+    auto blocks = [](size_t levels) { return repeat("{ ", levels) + repeat("} ", levels) + "return 7;"; };
+    EXPECT_EQ(evaluate(blocks(SME_MAX_NESTING_DEPTH)), "7");
+    expectError(blocks(SME_MAX_NESTING_DEPTH + 1), sme::error::Code::PARSE_NESTING_TOO_DEEP);
+
+    const size_t levels = SME_MAX_NESTING_DEPTH / 2;
+    EXPECT_EQ(evaluate("return " + repeat("(", levels) + "7" + repeat(")", levels) + ";"), "7");
+    EXPECT_EQ(evaluate("return 0" + repeat(" + 1", levels) + ";"), std::to_string(levels));
+    EXPECT_EQ(evaluate("x = 0; " + repeat("if (x >= 0) { x += 1; ", levels) + repeat("}", levels) + " return x;"),
+        std::to_string(levels));
+}
+
+// Оставшиеся лексемы не должны уводить разбор в рекурсию ни после ошибки, ни после самого предела.
+TEST(Limits, TokensAfterErrorDoNotRecurse)
+{
+    // Начало оператора, лексемы, которые за ним повторяются.
+    const std::pair<const char*, const char*> cases[] = {
+        {"y = ", "? "}, {"y = ", "= "}, {"y = ", "!"}, {"y = ", "("}, {"y = ", "[ "}, {"y = ", "f("}, {"y = ", "(int)"},
+        {"", "{"}, {"", "do "}, {"", "if ("}, {"", "if (x) "}, {"if (x) { } ", "else if "}};
+    for (const auto& [start, token] : cases) {
+        const std::string tokens = start + repeat(token, 50000) + " }";
+        sme::Engine engine;
+        EXPECT_TRUE(engine.LoadSource("func main() { " + tokens)) << token;
+        const auto error = engine.LoadSource("func main() { y = ); " + tokens);
+        ASSERT_TRUE(error) << token;
+        EXPECT_EQ(error->Code(), sme::error::Code::PARSE_EXPECTED_EXPRESSION) << token << ": " << error->Message();
+    }
+}
+
+// switch в языке нет, поэтому длинная цепочка else if — обычное дело, а не вложенность.
+TEST(Limits, ElseIfChainIsNotNesting)
+{
+    std::string source = "func pick(x) { if (x == 0) { return 0; }";
+    for (int i = 1; i < 5000; ++i) {
+        source += " else if (x == " + std::to_string(i) + ") { return " + std::to_string(i * 2) + "; }";
+    }
+    source += " else { return -1; } }\nfunc main() { return [pick(0), pick(1), pick(4999), pick(5000)]; }";
+    EXPECT_EQ(sourceText(source), "[0, 2, 9998, -1]");
+}
+
+// Вложенность таблиц не ограничена. Освобождение длинной цепочки t = [t] переполняло стек.
+TEST(Limits, DeepTablesAreReleased)
+{
+    // Вложенную таблицу может держать и ссылка на её элемент, и общее значение хоста.
+    sme::Value direct = sme::Value::Table({sme::Value::Integer(0)});
+    sme::Value byReference = direct;
+    sme::Value byShared = direct;
+    for (int i = 0; i < 100000; ++i) {
+        direct = sme::Value::Table({sme::Value::Integer(1), direct, sme::Value::Integer(2)});
+        byReference = sme::Value::Table({sme::Value{sme::IndexedReference{std::get<sme::TableHandle>(byReference), 0}}});
+        byShared = sme::Value::Table({sme::Value::Shared(byShared)});
+    }
+    direct = byReference = byShared = sme::Value::Null();
+    EXPECT_EQ(evaluate("t = [0]; for i = 1 .. 20000 { t = [t]; } t = 5; return t;"), "5");
+}
+
+// Освобождается только то, чем больше никто не владеет.
+TEST(Limits, SharedTableSurvivesRelease)
+{
+    EXPECT_EQ(evaluate("a = [1, 2]; b = [a, [a, 3]]; t = [b, [b], &a[1]]; b = 0; t = 0; return a;"), "[1, 2]");
+    EXPECT_EQ(evaluate("a = [[1], [2, [3]]]; t = [a[1], a]; a = 0; b = t[0]; t = 0; return b;"), "[2, [3]]");
+
+    const sme::Value shared = sme::Value::Shared(sme::Value::Table({sme::Value::Integer(1)}));
+    { const sme::Value holder = sme::Value::Table({shared, sme::Value::Table({shared})}); }
+    EXPECT_EQ(std::get<sme::SharedValue>(shared)->CastString(), "[1]");
+}
+
+TEST(Limits, CycleIsFoundInDeepTable)
+{
+    const std::string deep = "a = [0]; t = a; for i = 1 .. 3000 { t = [7, t]; } ";
+    expectError(deep + "a[0] = t; return 1;", sme::error::Code::VM_CYCLIC_TABLE_OWNERSHIP);
+    expectError(deep + "a.push(&t[1]); return 1;", sme::error::Code::VM_CYCLIC_TABLE_OWNERSHIP);
+    EXPECT_EQ(evaluate(deep + "b = [0]; b[0] = t; return len(b[0]);"), "2");
+
+    // К таблице [1] ведёт 2^40 путей, но каждая таблица проверяется один раз.
+    EXPECT_EQ(evaluate("t = [1]; for i = 1 .. 40 { t = [t, t]; } b = []; b.push(t); return len(b);"), "1");
+
+    // Общее значение хоста, которое ссылается само на себя, — не таблица внутри таблицы.
+    auto loop = std::make_shared<sme::Value>();
+    *loop = sme::Value{loop};
+    sme::Engine engine;
+    installAll(engine);
+    ASSERT_FALSE(engine.LoadSource("func main(x) { b = []; b.push([x]); return len(b); }"));
+    const sme::Value argument[] = {*loop};
+    const auto result = engine.Call("main", argument);
+    *loop = sme::Value::Null();
+    ASSERT_FALSE(result.error) << result.error->Message();
+    EXPECT_EQ(result.Value().CastString(), "1");
+}
+
+TEST(Limits, TableTextStopsAtDepthLimit)
+{
+    const std::string levels = std::to_string(SME_MAX_NESTING_DEPTH + 10);
+    EXPECT_EQ(evaluate("t = []; for i = 1 .. " + levels + " { t = [t]; } return str(t);"),
+        repeat("[", SME_MAX_NESTING_DEPTH) + "[...]" + repeat("]", SME_MAX_NESTING_DEPTH));
+}
+
+// t = [t, t] удваивает текст: после сорока шагов он не поместился бы ни в какую память.
+TEST(Limits, RepeatedTableTextIsTooLong)
+{
+    const std::string table = "s = str(" + std::to_string(SME_MAX_STRING_SIZE / 64 + 1) +
+        "); t = [s]; for i = 1 .. 40 { t = [t, t]; } ";
+    for (const char* text : {"\"\" + t", "t + \"\"", "(str)t", "str(t)"}) {
+        expectError(table + "return " + text + ";", sme::error::Code::VM_STRING_TOO_LONG);
+    }
+    EXPECT_EQ(evaluate(table + "print(t); return 1;"), "1"); // в лог уходит начало текста
+}
+
+TEST(Limits, StringSize)
+{
+    const std::string limit = std::to_string(SME_MAX_STRING_SIZE);
+    const std::string longest = "s = str(" + limit + "); ";
+    EXPECT_EQ(evaluate(longest + "return len(s);"), limit);
+    EXPECT_EQ(evaluate(longest + "return len(s + \"\");"), limit);
+    for (const std::string& body : {"return str(" + limit + " + 1);", std::string("return str(2147483647);"),
+        longest + "return s + \"x\";", longest + "return 1 + s;", longest + "s += 1; return s;"}) {
+        expectError(body, sme::error::Code::VM_STRING_TOO_LONG);
+    }
+}
+
+TEST(Limits, TableSize)
+{
+    const std::string limit = std::to_string(SME_MAX_TABLE_SIZE);
+    sme::Engine engine;
+    installAll(engine);
+    ASSERT_FALSE(engine.LoadSource("tab t;\n"
+        "func main() { if (len(t) == 0) t = tab(" + limit + "); return len(t); }\n"
+        "func create() { return tab(" + limit + " + 1); }\n"
+        "func createHuge() { return tab(2147483647); }\n"
+        "func push() { t.push(1); }\n"
+        "func join() { return t + [1]; }\n"
+        "func resize() { tabresize(&t, " + limit + " + 1); }\n"
+        "func resizeHuge() { tabresize(&t, 2147483647); }\n"
+        "func explode() { return strexplode(str(" + limit + "), 0); }\n"));
+    EXPECT_EQ(callValue(engine, "main").CastString(), limit);
+    for (const char* function : {"create", "createHuge", "push", "join", "resize", "resizeHuge", "explode"}) {
+        const auto result = engine.Call(function);
+        ASSERT_TRUE(result.error) << function;
+        EXPECT_EQ(result.error->Code(), sme::error::Code::VM_TABLE_TOO_LARGE) << function << ": " << result.error->Message();
+    }
+    EXPECT_EQ(callValue(engine, "main").CastString(), limit); // отказ не меняет таблицу
+}
+
+TEST(Limits, MacroTextIsBounded)
+{
+    // Каждый макрос удваивает предыдущий: A30 раскрылся бы в миллиард слагаемых.
+    std::string source = "#def A0 1\n";
+    for (int i = 1; i <= 30; ++i) {
+        const std::string previous = "A" + std::to_string(i - 1);
+        source += "#def A" + std::to_string(i) + " " + previous + "+" + previous + "\n";
+    }
+    EXPECT_EQ(sourceText(source + "func main() { return A3; }"), "8");
+
+    const auto result = runSource(source + "func main() { return A30; }");
+    ASSERT_TRUE(result.error);
+    EXPECT_EQ(result.error->Code(), sme::error::Code::PREPROCESSING_MACRO_EXPANSION_LIMIT);
+    EXPECT_EQ(result.error->Location().line, 32);
+
+    // Счёт общий на весь скрипт: строку с длинным макросом можно повторить сколько угодно раз.
+    const std::string quarter = "#def LONG 1" + std::string(SME_MAX_MACRO_SIZE / 4 - 3, ' ') + "+1\nfunc main() {\n";
+    EXPECT_EQ(sourceText(quarter + repeat("x = LONG;\n", 4) + "return x; }"), "2");
+    const auto repeated = runSource(quarter + repeat("x = LONG;\n", 5) + "return x; }");
+    ASSERT_TRUE(repeated.error);
+    EXPECT_EQ(repeated.error->Code(), sme::error::Code::PREPROCESSING_MACRO_EXPANSION_LIMIT);
+    EXPECT_EQ(repeated.error->Location().line, 7);
+}
+
+TEST(Limits, IncludeDepth)
+{
+    // 0.gs включает 1.gs, тот включает 2.gs и так далее. main лежит в последнем файле.
+    auto load = [](int includes) {
+        std::unordered_map<std::string, std::string> files;
+        for (int i = 0; i < includes; ++i) files[std::to_string(i) + ".gs"] = "#include \"" + std::to_string(i + 1) + ".gs\"\n";
+        files[std::to_string(includes) + ".gs"] = "func main() { return 1; }\n";
+        return runFiles(std::move(files), "0.gs");
+    };
+    EXPECT_EQ(load(SME_MAX_INCLUDE_DEPTH), "1");
+    EXPECT_EQ(load(SME_MAX_INCLUDE_DEPTH + 1), "error: includes are nested too deeply, the limit is " +
+        std::to_string(SME_MAX_INCLUDE_DEPTH) + " files");
+
+    // Файлы, включённые подряд, друг в друга не вложены.
+    std::unordered_map<std::string, std::string> flat;
+    for (int i = 0; i <= SME_MAX_INCLUDE_DEPTH; ++i) {
+        flat[std::to_string(i) + ".gs"] = "func f" + std::to_string(i) + "() { return 1; }\n";
+        flat["main.gs"] += "#include \"" + std::to_string(i) + ".gs\"\n";
+    }
+    flat["main.gs"] += "func main() { return f" + std::to_string(SME_MAX_INCLUDE_DEPTH) + "(); }\n";
+    EXPECT_EQ(runFiles(std::move(flat), "main.gs"), "1");
+}
+
+namespace {
+
+// main с этим телом под пределом steps. Тело стоит на пятой строке.
+sme::error::Result<sme::Value> runWithSteps(const std::string& body, size_t steps) {
+    sme::Engine engine;
+    installAll(engine);
+    engine.SetMaxSteps(steps);
+    if (auto error = engine.LoadSource(
+            "int g;\n"
+            "func one() { return 1; }\n"
+            "func down(n) { if (n > 1) down(n - 1); }\n"
+            "func fork(n) { if (n < 12) { m = n + 1; call(m, gs_fid(\"fork\")); call(m, gs_fid(\"fork\")); call(m, gs_fid(\"fork\")); } }\n" + body +
+            "\nfunc good() { return 7; }\n")) {
+        return {sme::Value::Null(), std::move(error)};
+    }
+    auto result = engine.Call("main");
+    EXPECT_EQ(callValue(engine, "good").ToInteger(), 7) << body; // ошибка не ломает движок
+    return result;
+}
+
+}  // анонимное пространство имён
+
+// Скрипт, который сам не закончится, получает ошибку, а не подвешивает приложение.
+TEST(Limits, EndlessScriptIsError)
+{
+    for (const char* body : {
+             "while (1) { }", "while (1) { continue; }", "while (1) { while (0) { } }", "while (1) { s = \"a\" + g; }",
+             "for (;;) { }", "for (;;) { continue; }", "for (i = 0; i < 1; i++) { i = -1; }",
+             "do { } while (1);", "do { continue; } while (1);",
+             "for i = 0 .. 1 { i = 0; }", "for i = 0 .. 1 { i = 0; continue; }", "for g = 0 .. 1 { g = 0; }",
+             "again: goto again;", "while (1) { for i = 1 .. 3 { if (i == 2) break; } }", "while (1) { one(); }"}) {
+        const auto result = runWithSteps(std::string("func main() { ") + body + " }", 1000);
+        ASSERT_TRUE(result.error) << body;
+        EXPECT_EQ(result.error->Code(), sme::error::Code::VM_TOO_MANY_STEPS) << body << ": " << result.error->Message();
+        EXPECT_EQ(result.error->Location().line, 5) << body;
+        EXPECT_NE(result.error->Message().find("1000"), std::string::npos) << result.error->Message();
+    }
+
+    // Глубина здесь небольшая, но вызовов вышло бы больше ста тысяч.
+    const auto result = runWithSteps("func main() { fork(1); }", 1000);
+    ASSERT_TRUE(result.error);
+    EXPECT_EQ(result.error->Code(), sme::error::Code::VM_TOO_MANY_STEPS) << result.error->Message();
+    EXPECT_EQ(result.error->Location().function, "fork");
+}
+
+// Шаг — итерация любого цикла или вызов скриптовой функции. Каждое тело тратит ровно 100 шагов.
+TEST(Limits, StepsAreCountedExactly)
+{
+    for (const char* body : {
+             "i = 0; while (i < 100) i += 1;", "for (i = 0; i < 100; i++) { }", "i = 0; do { i += 1; } while (i < 100);",
+             "for i = 1 .. 100 { }", "for g = 1 .. 100 { }", "i = 0; again: i += 1; if (i <= 100) goto again;",
+             "for i = 1 .. 100 { if (i % 2) continue; g = i; }", "for i = 1 .. 10 { for k = 1 .. 9 { } }",
+             "for i = 1 .. 50 { one(); }", "for i = 1 .. 50 { call(gs_fid(\"one\")); }", "down(50); down(50);",
+             // Переходы вперёд, break и нативные функции шагов не тратят.
+             "if (g == 0) { g = 1; } else { g = 2; } goto next; g = 3; next: for (;;) { break; } while (0) { }"
+             " t = [1, 2]; g = len(t) ? 1 : 2; for i = 1 .. 100 { }"}) {
+        const std::string source = std::string("func main() { ") + body + " }";
+        const auto enough = runWithSteps(source, 100);
+        EXPECT_FALSE(enough.error) << body << ": " << enough.error->Message();
+        const auto few = runWithSteps(source, 99);
+        ASSERT_TRUE(few.error) << body;
+        EXPECT_EQ(few.error->Code(), sme::error::Code::VM_TOO_MANY_STEPS) << body << ": " << few.error->Message();
+    }
+}
+
+// Запас шагов даётся на один вызов хоста: следующий Call и каждый Resume начинают с полного.
+TEST(Limits, StepsRestartForEveryHostCall)
+{
+    sme::Engine engine;
+    engine.SetMaxSteps(100);
+    ASSERT_FALSE(engine.LoadSource(R"(
+        func work() { for i = 1 .. 90 { } return 1; }
+        func game() { for (;;) { for i = 1 .. 90 { } stop; } }
+    )"));
+    for (int i = 0; i < 5; ++i) EXPECT_EQ(callValue(engine, "work").ToInteger(), 1);
+
+    // Главный цикл игры бесконечный, но на каждом кадре отдаёт управление через stop.
+    ASSERT_FALSE(engine.Call("game").error);
+    for (int frame = 0; frame < 20; ++frame) {
+        ASSERT_TRUE(engine.IsStopped());
+        EXPECT_EQ(callValue(engine, "work").ToInteger(), 1);
+        const auto resumed = engine.Resume();
+        ASSERT_FALSE(resumed.error) << resumed.error->Message();
+    }
+}
+
+TEST(Limits, NestedCallsShareSteps)
+{
+    sme::Engine engine;
+    int calls = 0;
+    engine.RegisterFn("host", [&](sme::Engine& self, sme::Arguments) {
+        ++calls;
+        (void)self.Call("work"); // ошибку не проверяет, но скрипт всё равно остановится
+        return sme::Value::Integer(1);
+    });
+    engine.SetMaxSteps(100);
+    ASSERT_FALSE(engine.LoadSource(R"(
+        func work() { for i = 1 .. 40 { } }
+        func main() { host(); host(); host(); host(); return 1; }
+    )"));
+    const auto result = engine.Call("main");
+    ASSERT_TRUE(result.error);
+    EXPECT_EQ(result.error->Code(), sme::error::Code::VM_TOO_MANY_STEPS) << result.error->Message();
+    EXPECT_EQ(result.error->Location().function, "work");
+    EXPECT_EQ(calls, 3); // два вызова по 41 шагу помещаются, третий нет
+}
+
+TEST(Limits, MaxStepsCanBeChanged)
+{
+    sme::Engine engine;
+    engine.RegisterFn("limit50", [](sme::Engine& self, sme::Arguments) {
+        self.SetMaxSteps(50);
+        return sme::Value::Integer(1);
+    });
+    ASSERT_FALSE(engine.LoadSource(R"(
+        func endless() { for (;;) { } }
+        func thousand() { for i = 1 .. 1000 { } return 1; }
+        func enough() { for i = 1 .. 90 { } limit50(); for i = 1 .. 50 { } return 1; }
+        func few() { for i = 1 .. 90 { } limit50(); for i = 1 .. 51 { } return 1; }
+    )"));
+    auto message = [&](const char* function, size_t steps) {
+        engine.SetMaxSteps(steps);
+        const auto result = engine.Call(function);
+        return result.error ? result.error->Message() : "ok";
+    };
+    auto tooLong = [](size_t steps) { return "script runs too long, the limit is " + std::to_string(steps) + " steps"; };
+
+    const auto byDefault = engine.Call("endless"); // SetMaxSteps ещё не вызывали
+    ASSERT_TRUE(byDefault.error);
+    EXPECT_EQ(byDefault.error->Message(), tooLong(SME_MAX_STEPS));
+
+    EXPECT_EQ(message("thousand", 999), tooLong(999));
+    EXPECT_EQ(message("thousand", 1000), "ok");
+    EXPECT_EQ(message("thousand", 0), "ok"); // 0 — без предела
+
+    // Нативная функция меняет предел посреди вызова: скрипт получает новый запас, а ошибка называет новый предел.
+    EXPECT_EQ(message("enough", 100), "ok");
+    EXPECT_EQ(message("few", 100), tooLong(50));
 }
 
 // Сьют регистрируется последним, поэтому эти тесты идут после остальных.

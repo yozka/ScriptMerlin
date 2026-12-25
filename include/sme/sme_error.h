@@ -31,6 +31,7 @@ namespace sme::error
 		PREPROCESSING_INTEGER_OUT_OF_RANGE = 1010,
 		PREPROCESSING_MACRO_EXPANSION_LIMIT = 1012,
 		PREPROCESSING_UNTERMINATED_COMMENT = 1013,
+		PREPROCESSING_INCLUDE_TOO_DEEP = 1014,
 
 		// Лексер: недопустимые символы и некорректные литералы.
 		LEXING_FAILURE = 2000,
@@ -54,6 +55,7 @@ namespace sme::error
 		PARSE_INVALID_ASSIGNMENT_TARGET = 3006,
 		PARSE_INTEGER_OUT_OF_RANGE = 3007,
 		PARSE_EXPECTED_EXPRESSION = 3008,
+		PARSE_NESTING_TOO_DEEP = 3009,
 
 		// Компилятор: ограничения байткода и ошибки семантической проверки.
 		COMPILATION_FAILURE = 4000,
@@ -114,6 +116,9 @@ namespace sme::error
 		VM_TABLE_POP_EMPTY = 5034,
 		VM_STOP_IN_NESTED_CALL = 5035,
 		VM_UNSUPPORTED_CAST_FORMAT = 5036,
+		VM_TABLE_TOO_LARGE = 5037,
+		VM_STRING_TOO_LONG = 5038,
+		VM_TOO_MANY_STEPS = 5039,
 
 		// Ошибки публичного API Engine.
 		ENGINE_NATIVE_EMPTY = 6000,
@@ -133,6 +138,8 @@ namespace sme::error
 	};
 
 
+	// Где ошибка. source — файл, в котором стоит строка: главный или включённый через #include.
+	// line — строка этого файла, 0 — неизвестна.
 	struct Location
 	{
 		std::string source;

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "sme_ast.h"
+#include "sme_source_map.h"
 #include "sme_state.h"
 
 #include <optional>
@@ -21,6 +22,6 @@ struct CompileEnv {
 
 // Два прохода на функцию: сначала собрать локалы (включая неявные из присваиваний),
 // потом породить регистровый байткод. Размер кадра после этого фиксирован.
-error::Result<std::vector<Chunk>> compile(const Program& program, const CompileEnv& env, std::string_view source);
+error::Result<std::vector<Chunk>> compile(const Program& program, const CompileEnv& env, const SourceMap& sources);
 
 }  // пространство имён sme

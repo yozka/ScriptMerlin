@@ -4,8 +4,10 @@
 #include "sme/sme_object.h"
 #include "sme/sme_value.h"
 #include "sme/sme_error.h"
+#include "sme_source_map.h"
 
 #include <cstdint>
+#include <limits>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -49,9 +51,10 @@ enum class Op : uint8_t {
     CmpLe,
     CmpGt,
     CmpGe,
-    Jump,         // ip = a
+    Jump,         // ip = a, только вперёд
+    JumpBack,     // ip = a, назад. Циклы замыкают JumpBack, JumpIfTrue и IncJumpLe, каждый тратит шаг
     JumpIfFalse,  // если r[a] ложно, ip = b
-    JumpIfTrue,
+    JumpIfTrue,   // если r[a] истинно, ip = b; конец do ... while
     JumpIfCmpFalse, // если r[a] <op> r[b] ложно, ip = e; <op> в c
     JumpIfCmpImmFalse, // сравнение r[a] с int16(d), переход в e если ложно
     JumpIfNotLe,  // если r[a] <= r[b] ложно, ip = c
@@ -85,7 +88,7 @@ enum class Op : uint8_t {
 };
 
 // Одна инструкция. Поля a..e — операнды, смысл зависит от op.
-// line нужен, чтобы ошибка выполнения указывала на строку скрипта.
+// line — строка склеенного текста: для сообщения об ошибке её переводит State::sources.
 struct alignas(16) Instruction {
     Op op{};
     uint16_t a = 0;
@@ -93,8 +96,9 @@ struct alignas(16) Instruction {
     uint16_t c = 0;
     uint16_t d = 0;
     uint16_t e = 0;
-    uint16_t line = 1;
+    int line = 1;
 };
+static_assert(sizeof(Instruction) == 16); // свободных байтов нет, новое поле удвоит размер
 
 // Скомпилированная функция: сколько регистров занять в кадре и сам код.
 struct Chunk {
@@ -116,7 +120,6 @@ struct Frame {
     size_t function = 0;
     size_t ip = 0;
     size_t currentInstruction = 0;
-    int currentLine = 0;
     std::vector<Value> regs;
     uint16_t parentDest = 0;   // куда в кадре вызывающего записать результат
     uint16_t supplied = 0;     // сколько аргументов реально передали
@@ -146,13 +149,27 @@ struct State
     std::vector<RunState> runStack;
     size_t frameSerial = 1;
     size_t referenceSerial = 1;
-    std::string sourceName = "script";
+    size_t maxSteps = SME_MAX_STEPS; // 0 — без предела
+    uint64_t stepsLeft = 0;          // запас шагов на текущий вызов хоста, вложенные вызовы тратят его же
+    SourceMap sources{"script"};
     bool hasRuntimeError = false;
     error::Error::Opt runtimeError;
 
     // Скрипт выполняется прямо сейчас, а не стоит на stop. Вызов хоста во время паузы
     // самостоятельный: остановленный скрипт его результата не ждёт.
     bool Running() const { return !runStack.empty() && !runStack.back().paused; }
+
+    // Полный запас шагов: хост начал вызов, продолжил его после stop или сменил предел.
+    void ResetSteps() { stepsLeft = maxSteps == 0 ? std::numeric_limits<uint64_t>::max() : maxSteps; }
+
+    // Тратит шаг: итерацию цикла или вызов скриптовой функции. Без них код закончится сам,
+    // поэтому остальные инструкции ничего не считают. false — шаги кончились, ошибка уже записана.
+    bool TakeStep() {
+        if (stepsLeft == 0) return OutOfSteps();
+        --stepsLeft;
+        return true;
+    }
+    bool OutOfSteps();
 
     // Локал, на который указывает ссылка. nullptr, если его кадр уже завершился.
     Value* FindLocal(const LocalReference& reference);

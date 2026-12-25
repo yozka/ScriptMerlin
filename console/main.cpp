@@ -24,7 +24,13 @@ public:
 
     void SetProperty(sme::Engine& engine, std::string_view name, const sme::Value& incoming) override {
         if (name == "value") {
-            _value = std::get<int>(incoming);
+            // Тип выбирает автор скрипта, поэтому он проверяется: std::get от чужого типа завершил бы приложение.
+            const auto* number = std::get_if<int>(&incoming);
+            if (!number) {
+                engine.RuntimeError(sme::error::Code::FUNCTION_ARGUMENTS, "value expects an integer");
+                return;
+            }
+            _value = *number;
             return;
         }
         engine.RuntimeError(sme::error::Code::OBJECT_UNKNOWN_PROPERTY,
@@ -33,10 +39,12 @@ public:
 
     sme::Value Call(sme::Engine& engine, std::string_view name, sme::Arguments args) override {
         if (name == "add") {
-            if (args.size() != 1) {
-				return {};
+            const auto* number = args.size() == 1 ? std::get_if<int>(&args[0]) : nullptr;
+            if (!number) {
+                engine.RuntimeError(sme::error::Code::FUNCTION_ARGUMENTS, "add expects 1 integer argument");
+                return sme::Value::Null();
             }
-            _value += std::get<int>(args[0]);
+            _value += *number;
             return sme::Value::Integer(_value);
         }
         engine.RuntimeError(sme::error::Code::OBJECT_UNKNOWN_METHOD,
@@ -75,5 +83,5 @@ func main() {
     }
     const sme::Value& result = callResult;
     std::cout << result.CastString() << "\n";
-    return std::get<int>(result) == 43 ? 0 : 1;
+    return result.ToInteger() == 43 ? 0 : 1;
 }

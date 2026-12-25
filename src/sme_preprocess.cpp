@@ -129,16 +129,25 @@ namespace sme
 			return {std::string{}, error::Error(error::Code::PREPROCESSING_FILE_OPEN_FAILED,
 				"cannot open '" + path + "'", std::move(location))};
 		}
+		// Читается сразу в строку: буфер на стеке занимал бы место на каждом уровне #include.
+		constexpr size_t portion = 4096;
 		std::string text;
-		std::byte buffer[4096];
 		for (;;) {
-			const size_t n = file->Read(std::span<std::byte>(buffer, sizeof buffer));
+			const size_t size = text.size();
+			text.resize(size + portion);
+			const size_t n = file->Read(std::as_writable_bytes(std::span(text).subspan(size)));
+			text.resize(size + n);
 			if (n == 0) {
 				break;
 			}
-			text.append(reinterpret_cast<const char*>(buffer), n);
 		}
 		return {std::move(text)};
+	}
+
+	// std::isspace зависит от локали приложения: в UTF-8 на macOS для него пробелы и байты 0x85 и 0xA0,
+	// а на них кончаются русские «х» и «Р».
+	bool isSpace(char c) {
+		return c == ' ' || (c >= '\t' && c <= '\r');
 	}
 
 	bool startsWithWord(const std::string& text, const char* word) {
@@ -146,16 +155,16 @@ namespace sme
 		if (text.compare(0, n, word) != 0) {
 			return false;
 		}
-		return text.size() == n || std::isspace(static_cast<unsigned char>(text[n]));
+		return text.size() == n || isSpace(text[n]);
 	}
 
 	std::string trim(std::string text) {
 		size_t begin = 0;
-		while (begin < text.size() && std::isspace(static_cast<unsigned char>(text[begin]))) {
+		while (begin < text.size() && isSpace(text[begin])) {
 			++begin;
 		}
 		size_t end = text.size();
-		while (end > begin && std::isspace(static_cast<unsigned char>(text[end - 1]))) {
+		while (end > begin && isSpace(text[end - 1])) {
 			--end;
 		}
 		return text.substr(begin, end - begin);
@@ -197,11 +206,20 @@ namespace sme
 		std::unordered_set<std::string> _emptyDefines;
 		std::vector<Literal> _literals;
 		error::Error::Opt _error;
+		int _includeDepth = 0;
+		size_t _macroSize = 0; // сколько текста уже дали макросы, счёт общий на весь скрипт
 		bool _abort = false;
 		std::string _out;
+		int _line = 1; // какая строка _out сейчас пишется
+		SourceMap _sources;
 		
 		error::Result<SourceUnit> Finish() const {
-			return {SourceUnit{_out, _literals}, _error};
+			return {SourceUnit{_out, _literals, _sources}, _error};
+		}
+
+		void EndLine() {
+			_out.push_back('\n');
+			++_line;
 		}
 
 		void AddError(error::Code code, std::string message, const std::string& source, int line = 0) {
@@ -253,12 +271,13 @@ namespace sme
 			_current = previous;
 		}
 		
-		// Каждой строке файла соответствует строка результата, пустая вместо директивы: лексер
-		// и парсер считают строки по результату, и номер в сообщении не должен сдвинуться.
+		// Каждой строке файла соответствует строка результата, пустая вместо директивы. Поэтому
+		// _sources достаточно знать, где начинается файл и где он продолжается после #include.
 		void ExpandStream(const std::string& text, const std::string& name) {
 			std::stringstream stream(text);
 			std::string line;
 			int lineNo = 0;
+			_sources.Add(_line, name, 1);
 			while (!_error && !_abort && std::getline(stream, line)) {
 				++lineNo;
 				line = trim(line);
@@ -267,10 +286,10 @@ namespace sme
 					auto expanded = Expand(line, 0, name, lineNo);
 					if (!expanded) continue;
 					_out += *expanded;
-					_out.push_back('\n');
+					EndLine();
 					continue;
 				}
-				_out.push_back('\n');
+				EndLine();
 				if (startsWithWord(line, "#include")) {
 					if (_current.empty()) {
 						AddError(error::Code::PREPROCESSING_INCLUDE_NOT_AVAILABLE,
@@ -278,6 +297,8 @@ namespace sme
 						continue;
 					}
 					IncludeLine(_current, line, lineNo);
+					// После #abort во включённом файле этот уже не продолжится: текст кончился там.
+					if (!_abort) _sources.Add(_line, name, lineNo + 1);
 				} else if (startsWithWord(line, "#def")) {
 					DefineLine(line, name, lineNo);
 				} else if (startsWithWord(line, "#abort")) {
@@ -313,7 +334,14 @@ namespace sme
 					"cannot include '" + rest.substr(1, end - 1) + "' from " + current, current, lineNo);
 				return;
 			}
+			if (_includeDepth == SME_MAX_INCLUDE_DEPTH) {
+				AddError(error::Code::PREPROCESSING_INCLUDE_TOO_DEEP, "includes are nested too deeply, the limit is " +
+					std::to_string(SME_MAX_INCLUDE_DEPTH) + " files", current, lineNo);
+				return;
+			}
+			++_includeDepth;
 			Process(*path);
+			--_includeDepth;
 		}
 		
 		void DefineLine(const std::string& line, const std::string& name, int lineNo) {
@@ -348,12 +376,10 @@ namespace sme
 		// Для не-литерального выражения значение остаётся null; макрос при этом
 		// по-прежнему раскрывается в исходный текст выражения.
 		void RememberLiteral(const std::string& name, const std::string& value, const std::string& file, int lineNo) {
-			auto lexed = lex(value, file);
+			auto lexed = lex(value, SourceMap(file, lineNo));
 			if (lexed.error) {
-				error::Location location = lexed.error->Location();
-				location.line = lineNo;
 				_error.emplace(lexed.error->Code(),
-					"invalid define '" + name + "': " + lexed.error->Message(), std::move(location));
+					"invalid define '" + name + "': " + lexed.error->Message(), lexed.error->Location());
 				return;
 			}
 			const std::vector<Token>& tokens = lexed;
@@ -439,13 +465,13 @@ namespace sme
 				const bool negate = startsWithWord(line, "#ifndef");
 				if (Defined(trim(line.substr(negate ? 7 : 6))) == negate) take = false;
 				do {
-					_out.push_back('\n');
+					EndLine();
 					if (!std::getline(stream, line)) return false;
 					++lineNo;
 					line = trim(line);
 				} while (line.empty());
 			}
-			if (!take) _out.push_back('\n');
+			if (!take) EndLine();
 			return take;
 		}
 		
@@ -491,6 +517,13 @@ namespace sme
 					if (it != _defines.end() && !it->second.empty()) {
 						auto expanded = Expand(it->second, depth + 1, name, lineNo);
 						if (!expanded) return std::nullopt;
+						// Одной глубины мало: #def B A+A, #def C B+B и дальше каждый раз удваивают текст.
+						_macroSize += expanded->size();
+						if (_macroSize > SME_MAX_MACRO_SIZE) {
+							AddError(error::Code::PREPROCESSING_MACRO_EXPANSION_LIMIT, "macros expand to too much text, the limit is " +
+								std::to_string(SME_MAX_MACRO_SIZE) + " bytes", name, lineNo);
+							return std::nullopt;
+						}
 						// Пробелы не дают значению склеиться с соседями: при #def N -1 запись x-N
 						// превратилась бы в x--1.
 						out.push_back(' ');

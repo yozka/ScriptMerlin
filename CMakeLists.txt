@@ -25,15 +25,28 @@ if(NOT SME_ENABLE_ASSERTS MATCHES "^(AUTO|ON|OFF)$")
     message(FATAL_ERROR "SME_ENABLE_ASSERTS must be AUTO, ON, or OFF")
 endif()
 
-set(SME_MAX_CALL_DEPTH 64 CACHE STRING "Maximum nested script call depth")
-if(NOT SME_MAX_CALL_DEPTH MATCHES "^[1-9][0-9]*$")
-    message(FATAL_ERROR "SME_MAX_CALL_DEPTH must be a positive integer")
-endif()
+# Пределы для скриптов. За пределом скрипт получает ошибку, а приложение продолжает работать.
+# Больше 2147483647 нельзя: размеры и индексы в скрипте — int.
+set(sme_limits)
+macro(sme_limit name default description)
+    # Предел, который другой проект задал через set() перед add_subdirectory, остаётся как есть.
+    if(NOT DEFINED ${name} OR DEFINED CACHE{${name}})
+        set(${name} ${default} CACHE STRING "${description}")
+    endif()
+    if(NOT "${${name}}" MATCHES "^[1-9][0-9]*$" OR "${${name}}" GREATER 2147483647)
+        message(FATAL_ERROR "${name} must be an integer from 1 to 2147483647")
+    endif()
+    list(APPEND sme_limits ${name}=${${name}})
+endmacro()
 
-set(SME_MAX_RECURSION_DEPTH 256 CACHE STRING "Maximum script recursion depth")
-if(NOT SME_MAX_RECURSION_DEPTH MATCHES "^[1-9][0-9]*$")
-    message(FATAL_ERROR "SME_MAX_RECURSION_DEPTH must be a positive integer")
-endif()
+sme_limit(SME_MAX_CALL_DEPTH 64 "Maximum nested script call depth")
+sme_limit(SME_MAX_RECURSION_DEPTH 256 "Maximum script recursion depth")
+sme_limit(SME_MAX_STEPS 10000000 "Maximum loop iterations and function calls in one script run")
+sme_limit(SME_MAX_NESTING_DEPTH 200 "Maximum nesting of brackets, blocks and operators in a script")
+sme_limit(SME_MAX_INCLUDE_DEPTH 64 "Maximum nesting of included files")
+sme_limit(SME_MAX_TABLE_SIZE 1048576 "Maximum number of elements in a script table")
+sme_limit(SME_MAX_STRING_SIZE 16777216 "Maximum script string size in bytes")
+sme_limit(SME_MAX_MACRO_SIZE 1048576 "Maximum text in bytes that macros may add to one script")
 
 set(mln_headers
     ${CMAKE_CURRENT_SOURCE_DIR}/include/sme/sme.h
@@ -58,6 +71,9 @@ set(mln_sources
     ${CMAKE_CURRENT_SOURCE_DIR}/src/sme_compiler.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/sme_machine.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/sme_state.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/sme_limits.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/sme_number.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/sme_source_map.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/smelib_filesystem.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/smelib_default.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/smelib_gs.cpp
@@ -65,6 +81,9 @@ set(mln_sources
     ${CMAKE_CURRENT_SOURCE_DIR}/src/sme_ast.h
     ${CMAKE_CURRENT_SOURCE_DIR}/src/sme_compiler.h
     ${CMAKE_CURRENT_SOURCE_DIR}/src/sme_lexer.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/sme_limits.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/sme_number.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/sme_source_map.h
     ${CMAKE_CURRENT_SOURCE_DIR}/src/sme_machine.h
     ${CMAKE_CURRENT_SOURCE_DIR}/src/sme_parser.h
     ${CMAKE_CURRENT_SOURCE_DIR}/src/sme_preprocess.h
@@ -85,10 +104,7 @@ target_include_directories(ScriptMerlin
 )
 
 target_compile_features(ScriptMerlin PUBLIC ${SME_CXX_STANDARD_FEATURE})
-target_compile_definitions(ScriptMerlin PRIVATE
-    SME_MAX_CALL_DEPTH=${SME_MAX_CALL_DEPTH}
-    SME_MAX_RECURSION_DEPTH=${SME_MAX_RECURSION_DEPTH}
-)
+target_compile_definitions(ScriptMerlin PRIVATE ${sme_limits})
 if(SME_ENABLE_ASSERTS STREQUAL "ON")
     target_compile_definitions(ScriptMerlin PRIVATE SME_ENABLE_ASSERTS=1)
 elseif(SME_ENABLE_ASSERTS STREQUAL "OFF")

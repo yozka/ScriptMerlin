@@ -1,10 +1,10 @@
 #include "sme/smelib_default.h"
 
+#include "sme_limits.h"
 #include "sme/sme_error.h"
 #include "sme/sme_logging.h"
 #include "sme/sme_value.h"
 
-#include <cctype>
 #include <cmath>
 #include <limits>
 #include <span>
@@ -42,9 +42,11 @@ void sme::library::InstallDefault(Engine& engine)
 				engine.RuntimeError(error::Code::FUNCTION_ARGUMENTS, "str size is negative");
 				return Value::Null();
 			}
+			if (!StringFits(engine, static_cast<size_t>(*count))) return Value::Null();
 			return Value::String(std::string(static_cast<size_t>(*count), '\0'));
 		}
-		return Value::String(args[0].CastString());
+		std::string text = args[0].CastString();
+		return StringFits(engine, text.size()) ? Value::String(std::move(text)) : Value::Null();
 	});
 	
 	
@@ -58,7 +60,9 @@ void sme::library::InstallDefault(Engine& engine)
 			engine.RuntimeError(error::Code::FUNCTION_ARGUMENTS, "tab size expects a non-negative int");
 			return Value::Null();
 		}
-		return Value::Table(std::vector<Value>(static_cast<size_t>(std::get<int>(args[0])), Value::Null()));
+		const auto size = static_cast<size_t>(std::get<int>(args[0]));
+		if (!TableFits(engine, size)) return Value::Null();
+		return Value::Table(std::vector<Value>(size, Value::Null()));
 	});
 	
 	
@@ -167,6 +171,7 @@ void sme::library::InstallDefault(Engine& engine)
 		while (!delimiter.empty()) {
 			const size_t end = text.find(delimiter, begin);
 			if (end == std::string::npos) break;
+			if (!TableFits(engine, parts.size() + 2)) return Value::Null(); // эта часть и хвост после неё
 			parts.push_back(Value::String(text.substr(begin, end - begin)));
 			begin = end + delimiter.size();
 		}
@@ -175,6 +180,8 @@ void sme::library::InstallDefault(Engine& engine)
 	});
 	
 	
+	// strupr и strlwr меняют только латиницу. std::toupper и std::tolower зависят от локали приложения
+	// и в UTF-8 портят русские буквы: принимают каждый их байт за отдельный символ.
 	engine.RegisterFn("strupr", [](Engine& engine, Arguments args)
 	{
 		if (args.size() != 1) {
@@ -184,7 +191,7 @@ void sme::library::InstallDefault(Engine& engine)
 		
 		std::string text = args[0].ToString();
 		for (char& character : text) {
-			character = static_cast<char>(std::toupper(static_cast<unsigned char>(character)));
+			if (character >= 'a' && character <= 'z') character = static_cast<char>(character - 'a' + 'A');
 		}
 		return Value::String(std::move(text));
 	});
@@ -199,7 +206,7 @@ void sme::library::InstallDefault(Engine& engine)
 		
 		std::string text = args[0].ToString();
 		for (char& character : text) {
-			character = static_cast<char>(std::tolower(static_cast<unsigned char>(character)));
+			if (character >= 'A' && character <= 'Z') character = static_cast<char>(character - 'A' + 'a');
 		}
 		return Value::String(std::move(text));
 	});

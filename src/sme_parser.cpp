@@ -9,8 +9,11 @@
 // поэтому «return» и «1;» на следующей строке возвращает null, а единица
 // становится отдельным выражением и выбрасывается.
 
+#include <algorithm>
 #include <limits>
 #include <optional>
+#include <string>
+#include <string_view>
 #include <utility>
 
 namespace sme {
@@ -18,9 +21,9 @@ namespace {
 
 class Parser {
 public:
-    Parser(std::vector<Token> tokens, std::string name)
+    Parser(std::vector<Token> tokens, const SourceMap& sources)
         : _tokens(std::move(tokens))
-        , _name(std::move(name)) {}
+        , _sources(sources) {}
 
     error::Result<Program> Run() {
         Program program;
@@ -42,27 +45,52 @@ public:
                 continue;
             }
             Report(error::Code::PARSE_EXPECTED_FUNCTION_OR_DECLARATION,
-                "expected a function or declaration in " + _name + ", got " + Spell(Peek()), Peek().line);
+                "expected a function or declaration" + In(Peek().line) + ", got " + Spell(Peek()), Peek().line);
         }
         return {std::move(program), std::move(_error)};
     }
 
 private:
     std::vector<Token> _tokens;
-    std::string _name;
+    Token _missing; // что вернёт Consume, если нужной лексемы нет
+    const SourceMap& _sources;
     size_t _pos = 0;
     // Скобки, внутри которых перевод строки не должен заканчивать оператор.
     // _group — круглые и квадратные, _braceExpr — фигурные в выражении (таблица).
     int _group = 0;
     int _braceExpr = 0;
+    int _depth = 0; // сколько уровней вложенности сейчас открыто, см. Level
     error::Error::Opt _error;
+
+    // Уровень вложенности на время разбора конструкции. Парсер и компилятор рекурсивны и на каждый
+    // уровень тратят стек, поэтому за пределом — ошибка загрузки. Дальше разбор останавливают
+    // проверки _error в ParseStmt, ParseExpr и ParseUnary: через них проходит вся рекурсия.
+    class Level {
+    public:
+        explicit Level(Parser& parser) : _parser(parser) {
+            ++_parser._depth;
+            _parser.CheckDepth(_parser._depth, _parser._tokens[_parser._pos].line);
+        }
+        ~Level() { --_parser._depth; }
+        Level(const Level&) = delete;
+        Level& operator=(const Level&) = delete;
+
+    private:
+        Parser& _parser;
+    };
+
+    void CheckDepth(int depth, int line) {
+        if (depth <= SME_MAX_NESTING_DEPTH) return;
+        Report(error::Code::PARSE_NESTING_TOO_DEEP, "nesting is too deep" + In(line) +
+            ", the limit is " + std::to_string(SME_MAX_NESTING_DEPTH) + " levels", line);
+    }
+
+    // « in main.gs» — файл, в котором стоит строка.
+    std::string In(int line) const { return " in " + _sources.Locate(line).source; }
 
     void Report(error::Code code, std::string message, int line) {
         if (_error) return;
-        error::Location location;
-        location.source = _name;
-        location.line = line;
-        _error.emplace(code, std::move(message), std::move(location));
+        _error.emplace(code, std::move(message), _sources.Locate(line));
     }
 
     const Token& Peek() {
@@ -93,7 +121,7 @@ private:
         return true;
     }
 
-    Token Consume(Token::Kind kind, const std::string& what) {
+    const Token& Consume(Token::Kind kind, std::string_view what) {
         // Лексер всегда склеивает ']]'. В t[idx[0]] здесь нужна одна скобка, вторая остаётся на месте.
         if (kind == Token::Kind::RBracket && Check(Token::Kind::RChar)) {
             _tokens[_pos].kind = Token::Kind::RBracket;
@@ -108,11 +136,10 @@ private:
         }
         if (!Check(kind)) {
             Report(error::Code::PARSE_EXPECTED_TOKEN,
-                "expected " + what + " in " + _name + ", got " + Spell(Peek()), Peek().line);
-            Token missing;
-            missing.kind = kind;
-            missing.line = Peek().line;
-            return missing;
+                "expected " + std::string(what) + In(Peek().line) + ", got " + Spell(Peek()), Peek().line);
+            _missing.kind = kind;
+            _missing.line = Peek().line;
+            return _missing;
         }
         Account(kind);
         return _tokens[_pos++];
@@ -174,7 +201,7 @@ private:
             return;
         }
         Report(error::Code::PARSE_EXPECTED_END_OF_STATEMENT,
-            "expected end of statement in " + _name + ", got " + Spell(Peek()), Peek().line);
+            "expected end of statement" + In(Peek().line) + ", got " + Spell(Peek()), Peek().line);
     }
 
     void RememberGlobal(Program& program, const std::string& global, GlobalKind kind) {
@@ -238,7 +265,7 @@ private:
             size_t before = _pos;
             body.push_back(ParseStmt());
             if (_pos == before) {
-                Report(error::Code::PARSE_NO_PROGRESS, "parser did not advance in " + _name, Peek().line);
+                Report(error::Code::PARSE_NO_PROGRESS, "parser did not advance" + In(Peek().line), Peek().line);
                 if (!Check(Token::Kind::End)) ++_pos;
             }
         }
@@ -258,6 +285,8 @@ private:
 
     std::unique_ptr<Stmt> ParseStmt() {
         SkipNewlines();
+        const Level level(*this);
+        if (_error) return MakeStmt(Stmt::Kind::Expr, Peek().line);
         if (Check(Token::Kind::LBrace)) {
             auto stmt = MakeStmt(Stmt::Kind::Block, Peek().line);
             stmt->body = ParseBlock();
@@ -421,21 +450,31 @@ private:
         }
     }
 
+    // else if — следующая ветка той же цепочки, а не вложенность, поэтому здесь цикл.
     std::unique_ptr<Stmt> ParseIf() {
+        auto first = ParseBranch();
+        Stmt* last = first.get();
+        while (!_error) {
+            SkipNewlines();
+            if (!Match(Token::Kind::KwElse)) break;
+            last->hasElse = true;
+            SkipNewlines();
+            if (!Check(Token::Kind::KwIf)) {
+                last->elseBody = ParseSuite();
+                break;
+            }
+            last->elseBody.push_back(ParseBranch());
+            last = last->elseBody.back().get();
+        }
+        return first;
+    }
+
+    // Одна ветка: if, условие и тело.
+    std::unique_ptr<Stmt> ParseBranch() {
         Token token = Consume(Token::Kind::KwIf, "'if'");
         auto stmt = MakeStmt(Stmt::Kind::If, token.line);
         stmt->expr = ParseHeaderExpr();
         stmt->body = ParseSuite();
-        SkipNewlines();
-        if (Match(Token::Kind::KwElse)) {
-            stmt->hasElse = true;
-            SkipNewlines();
-            if (Check(Token::Kind::KwIf)) {
-                stmt->elseBody.push_back(ParseIf());
-            } else {
-                stmt->elseBody = ParseSuite();
-            }
-        }
         return stmt;
     }
 
@@ -511,11 +550,13 @@ private:
     }
 
     std::unique_ptr<Expr> ParseExpr() {
+        const Level level(*this);
+        if (_error) return MakeExpr(Expr::Kind::Null, Peek().line);
         auto left = ParseTernary();
         if (auto form = AsAssign(Peek().kind)) {
             if (!Assignable(*left)) {
                 Report(error::Code::PARSE_INVALID_ASSIGNMENT_TARGET,
-                    "invalid assignment target in " + _name, left->line);
+                    "invalid assignment target" + In(left->line), left->line);
             }
             int line = Peek().line;
             ++_pos;
@@ -525,8 +566,8 @@ private:
             if (form->compound) {
                 expr->binary = form->op;
             }
-            expr->kids.push_back(std::move(left));
-            expr->kids.push_back(std::move(rhs));
+            Attach(*expr, std::move(left));
+            Attach(*expr, std::move(rhs));
             return expr;
         }
         return left;
@@ -547,9 +588,9 @@ private:
         Consume(Token::Kind::Colon, "':'");
         SkipNewlines();
         auto no = ParseExpr();
-        expr->kids.push_back(std::move(cond));
-        expr->kids.push_back(std::move(yes));
-        expr->kids.push_back(std::move(no));
+        Attach(*expr, std::move(cond));
+        Attach(*expr, std::move(yes));
+        Attach(*expr, std::move(no));
         return expr;
     }
 
@@ -586,7 +627,7 @@ private:
 
     std::unique_ptr<Expr> ParseBinary(int minPrec) {
         auto left = ParseUnary();
-        while (true) {
+        while (!_error) {
             size_t save = _pos;
             SkipNewlines();
             auto op = AsBinary(Peek().kind);
@@ -600,14 +641,26 @@ private:
             int line = Peek().line;
             ++_pos;
             SkipNewlines();
-            auto right = ParseBinary(op->prec + 1);
+            auto right = ParseRight(op->prec + 1);
             auto expr = MakeExpr(Expr::Kind::Binary, line);
             expr->binary = op->op;
-            expr->kids.push_back(std::move(left));
-            expr->kids.push_back(std::move(right));
+            Attach(*expr, std::move(left));
+            Attach(*expr, std::move(right));
             left = std::move(expr);
         }
         return left;
+    }
+
+    // Правый операнд, на уровень глубже своего оператора: b == c в a && b == c.
+    std::unique_ptr<Expr> ParseRight(int minPrec) {
+        const Level level(*this);
+        return ParseBinary(minPrec);
+    }
+
+    // Операнд префиксного оператора или каста, тоже на уровень глубже: !!x, (int)(int)x.
+    std::unique_ptr<Expr> ParseOperand() {
+        const Level level(*this);
+        return ParseUnary();
     }
 
     // Каст начинается со слова в скобках: (int)x, (str "%d")x. Выражение (str(x) == "1") начинается
@@ -624,36 +677,35 @@ private:
             next() != Token::Kind::LParen;
     }
 
-    std::unique_ptr<Expr> ParseUnary() {
-        if (LookingAtCast()) {
-            int line = Peek().line;
-            Consume(Token::Kind::LParen, "'('");
-            std::string type = "str";
-            if (Match(Token::Kind::KwInt)) type = "int";
-            else if (Match(Token::Kind::KwFloat)) type = "float";
-            else Consume(Token::Kind::KwStr, "type");
-            std::string format;
-            if (Check(Token::Kind::String)) {
-                format = _tokens[_pos++].text;
-            }
-            Consume(Token::Kind::RParen, "')'");
-            auto expr = MakeExpr(Expr::Kind::Cast, line);
-            expr->text = type;
-            expr->format = std::move(format);
-            expr->kids.push_back(ParseUnary());
-            return expr;
+    std::unique_ptr<Expr> ParseCast() {
+        auto expr = MakeExpr(Expr::Kind::Cast, Peek().line);
+        Consume(Token::Kind::LParen, "'('");
+        expr->text = "str";
+        if (Match(Token::Kind::KwInt)) expr->text = "int";
+        else if (Match(Token::Kind::KwFloat)) expr->text = "float";
+        else Consume(Token::Kind::KwStr, "type");
+        if (Check(Token::Kind::String)) {
+            expr->format = _tokens[_pos++].text;
         }
+        Consume(Token::Kind::RParen, "')'");
+        Attach(*expr, ParseOperand());
+        return expr;
+    }
+
+    std::unique_ptr<Expr> ParseUnary() {
+        if (_error) return MakeExpr(Expr::Kind::Null, Peek().line);
+        if (LookingAtCast()) return ParseCast();
         if (Match(Token::Kind::Question)) {
-            Token name = Consume(Token::Kind::Identifier, "name");
+            const Token& name = Consume(Token::Kind::Identifier, "name");
             auto expr = MakeExpr(Expr::Kind::Query, name.line);
             expr->text = name.text;
             return expr;
         }
         if (Match(Token::Kind::PlusPlus) || Match(Token::Kind::MinusMinus)) {
-            Token op = _tokens[_pos - 1];
+            const Token& op = _tokens[_pos - 1];
             auto expr = MakeExpr(op.kind == Token::Kind::PlusPlus ? Expr::Kind::PostInc : Expr::Kind::PostDec, op.line);
             expr->prefix = true;
-            expr->kids.push_back(ParseUnary());
+            Attach(*expr, ParseOperand());
             return expr;
         }
         if (Check(Token::Kind::Minus) && _pos + 1 < _tokens.size() &&
@@ -666,31 +718,32 @@ private:
         }
         if (Match(Token::Kind::Bang) || Match(Token::Kind::KwNot) || Match(Token::Kind::Minus) || Match(Token::Kind::Tilde) ||
             Match(Token::Kind::Amp) || Match(Token::Kind::Star)) {
-            Token op = _tokens[_pos - 1];
+            const Token& op = _tokens[_pos - 1];
             if (op.kind == Token::Kind::Star) {
-                auto inner = ParseUnary();
+                auto inner = ParseOperand();
                 // *n++ — это (*n)++, меняется значение по ссылке, а не «указатель».
                 // Запись «сдвинуть указатель» этим синтаксисом сделать нельзя.
                 if (inner->kind == Expr::Kind::PostInc || inner->kind == Expr::Kind::PostDec) {
                     auto deref = MakeExpr(Expr::Kind::Deref, op.line);
-                    deref->kids.push_back(std::move(inner->kids[0]));
-                    inner->kids[0] = std::move(deref);
+                    Attach(*deref, std::move(inner->kids[0]));
+                    inner->kids.clear();
+                    Attach(*inner, std::move(deref));
                     return inner;
                 }
                 auto expr = MakeExpr(Expr::Kind::Deref, op.line);
-                expr->kids.push_back(std::move(inner));
+                Attach(*expr, std::move(inner));
                 return expr;
             }
             if (op.kind == Token::Kind::Amp) {
                 auto expr = MakeExpr(Expr::Kind::Addr, op.line);
-                expr->kids.push_back(ParseUnary());
+                Attach(*expr, ParseOperand());
                 return expr;
             }
             auto expr = MakeExpr(Expr::Kind::Unary, op.line);
             if (op.kind == Token::Kind::Minus) expr->unary = UnaryOp::Neg;
             else if (op.kind == Token::Kind::Tilde) expr->unary = UnaryOp::BitNot;
             else expr->unary = UnaryOp::Not;
-            expr->kids.push_back(ParseUnary());
+            Attach(*expr, ParseOperand());
             return expr;
         }
         return ParsePostfix();
@@ -698,61 +751,67 @@ private:
 
     std::unique_ptr<Expr> ParsePostfix() {
         auto expr = ParsePrimary();
-        while (true) {
-            if (Match(Token::Kind::LParen)) {
-                auto call = MakeExpr(Expr::Kind::Call, expr->line);
-                call->kids.push_back(std::move(expr));
-                if (!Check(Token::Kind::RParen)) {
-                    do {
-                        call->kids.push_back(ParseExpr());
-                    } while (Match(Token::Kind::Comma));
-                }
-                Consume(Token::Kind::RParen, "')'");
-                expr = std::move(call);
-                continue;
-            }
-            if (Match(Token::Kind::LBracket)) {
-                auto index = MakeExpr(Expr::Kind::Index, expr->line);
-                index->kids.push_back(std::move(expr));
-                index->kids.push_back(ParseExpr());
-                Consume(Token::Kind::RBracket, "']'");
-                expr = std::move(index);
-                continue;
-            }
-            if (Match(Token::Kind::LChar)) {
-                auto index = MakeExpr(Expr::Kind::CharIndex, expr->line);
-                index->kids.push_back(std::move(expr));
-                index->kids.push_back(ParseExpr());
-                Consume(Token::Kind::RChar, "']]'");
-                expr = std::move(index);
-                continue;
-            }
-            if (Match(Token::Kind::Dot)) {
-                Token name = Consume(Token::Kind::Identifier, "property name");
-                auto member = MakeExpr(Expr::Kind::Member, name.line);
-                member->text = name.text;
-                member->kids.push_back(std::move(expr));
-                expr = std::move(member);
-                continue;
-            }
-            if (Match(Token::Kind::PlusPlus) || Match(Token::Kind::MinusMinus)) {
-                Token op = _tokens[_pos - 1];
-                auto updated = MakeExpr(op.kind == Token::Kind::PlusPlus ? Expr::Kind::PostInc : Expr::Kind::PostDec, op.line);
-                updated->kids.push_back(std::move(expr));
-                expr = std::move(updated);
-                continue;
-            }
-            break;
+        while (!_error && ParseSuffix(expr)) {
         }
         return expr;
     }
 
-    std::unique_ptr<Expr> ParsePrimary() {
+    // Один суффикс: вызов, индекс, свойство, x++. expr становится его операндом. false — суффиксов нет.
+    bool ParseSuffix(std::unique_ptr<Expr>& expr) {
+        if (Match(Token::Kind::LParen)) {
+            auto call = MakeExpr(Expr::Kind::Call, expr->line);
+            Attach(*call, std::move(expr));
+            if (!Check(Token::Kind::RParen)) {
+                do {
+                    Attach(*call, ParseExpr());
+                } while (Match(Token::Kind::Comma));
+            }
+            Consume(Token::Kind::RParen, "')'");
+            expr = std::move(call);
+            return true;
+        }
+        if (Match(Token::Kind::LBracket)) {
+            auto index = MakeExpr(Expr::Kind::Index, expr->line);
+            Attach(*index, std::move(expr));
+            Attach(*index, ParseExpr());
+            Consume(Token::Kind::RBracket, "']'");
+            expr = std::move(index);
+            return true;
+        }
+        if (Match(Token::Kind::LChar)) {
+            auto index = MakeExpr(Expr::Kind::CharIndex, expr->line);
+            Attach(*index, std::move(expr));
+            Attach(*index, ParseExpr());
+            Consume(Token::Kind::RChar, "']]'");
+            expr = std::move(index);
+            return true;
+        }
+        if (Match(Token::Kind::Dot)) {
+            const Token& name = Consume(Token::Kind::Identifier, "property name");
+            auto member = MakeExpr(Expr::Kind::Member, name.line);
+            member->text = name.text;
+            Attach(*member, std::move(expr));
+            expr = std::move(member);
+            return true;
+        }
+        if (Match(Token::Kind::PlusPlus) || Match(Token::Kind::MinusMinus)) {
+            const Token& op = _tokens[_pos - 1];
+            auto updated = MakeExpr(op.kind == Token::Kind::PlusPlus ? Expr::Kind::PostInc : Expr::Kind::PostDec, op.line);
+            Attach(*updated, std::move(expr));
+            expr = std::move(updated);
+            return true;
+        }
+        return false;
+    }
+
+    // Литерал или имя. nullptr — здесь что-то другое. Отдельно от скобок, чтобы временные значения
+    // литералов не занимали стек на каждом уровне вложенности.
+    std::unique_ptr<Expr> ParseLeaf() {
         Token token = Peek();
         if (Match(Token::Kind::Int)) {
             if (token.text == "2147483648") {
                 Report(error::Code::PARSE_INTEGER_OUT_OF_RANGE,
-                    "integer literal out of range in " + _name, token.line);
+                    "integer literal out of range" + In(token.line), token.line);
             }
             auto expr = MakeExpr(Expr::Kind::Int, token.line);
             expr->intValue = token.intValue;
@@ -792,28 +851,6 @@ private:
             expr->intValue = 1;
             return expr;
         }
-        if (Check(Token::Kind::Identifier) && token.text == "newobj") {
-            size_t look = _pos + 1;
-            while (look < _tokens.size() && _tokens[look].kind == Token::Kind::Newline) {
-                ++look;
-            }
-            if (look < _tokens.size() && _tokens[look].kind == Token::Kind::Lt) {
-                ++_pos;
-                Consume(Token::Kind::Lt, "'<'");
-                Token type = Consume(Token::Kind::Identifier, "type name");
-                Consume(Token::Kind::Gt, "'>'");
-                Consume(Token::Kind::LParen, "'('");
-                auto expr = MakeExpr(Expr::Kind::NewObj, token.line);
-                expr->text = type.text;
-                if (!Check(Token::Kind::RParen)) {
-                    do {
-                        expr->kids.push_back(ParseExpr());
-                    } while (Match(Token::Kind::Comma));
-                }
-                Consume(Token::Kind::RParen, "')'");
-                return expr;
-            }
-        }
         if (Check(Token::Kind::KwVar) && _pos + 1 < _tokens.size() && _tokens[_pos + 1].kind == Token::Kind::LParen) {
             Token name = _tokens[_pos++];
             auto expr = MakeExpr(Expr::Kind::Name, name.line);
@@ -832,20 +869,49 @@ private:
             expr->text = token.text;
             return expr;
         }
+        return nullptr;
+    }
+
+    // newobj<Тип>(аргументы). Без '<' следом newobj — обычное имя.
+    bool LookingAtNewObj() {
+        if (!Check(Token::Kind::Identifier) || Peek().text != "newobj") return false;
+        size_t look = _pos + 1;
+        while (_tokens[look].kind == Token::Kind::Newline) ++look;
+        return _tokens[look].kind == Token::Kind::Lt;
+    }
+
+    std::unique_ptr<Expr> ParsePrimary() {
+        const int line = Peek().line;
+        if (LookingAtNewObj()) {
+            auto expr = MakeExpr(Expr::Kind::NewObj, line);
+            ++_pos;
+            Consume(Token::Kind::Lt, "'<'");
+            expr->text = Consume(Token::Kind::Identifier, "type name").text;
+            Consume(Token::Kind::Gt, "'>'");
+            Consume(Token::Kind::LParen, "'('");
+            if (!Check(Token::Kind::RParen)) {
+                do {
+                    Attach(*expr, ParseExpr());
+                } while (Match(Token::Kind::Comma));
+            }
+            Consume(Token::Kind::RParen, "')'");
+            return expr;
+        }
+        if (auto leaf = ParseLeaf()) return leaf;
         if (Match(Token::Kind::LParen)) {
             auto expr = ParseExpr();
             Consume(Token::Kind::RParen, "')'");
             return expr;
         }
         if (Match(Token::Kind::LBrace)) {
-            auto expr = MakeExpr(Expr::Kind::List, token.line);
+            auto expr = MakeExpr(Expr::Kind::List, line);
             ++_braceExpr;
             if (!Check(Token::Kind::RBrace)) {
                 do {
                     if (Check(Token::Kind::RBrace)) {
                         break;
                     }
-                    expr->kids.push_back(ParseExpr());
+                    Attach(*expr, ParseExpr());
                 } while (Match(Token::Kind::Comma));
             }
             Consume(Token::Kind::RBrace, "'}'");
@@ -860,21 +926,26 @@ private:
             Account(Token::Kind::LBracket);
         }
         if (nested || Match(Token::Kind::LBracket)) {
-            auto expr = MakeExpr(Expr::Kind::List, token.line);
+            auto expr = MakeExpr(Expr::Kind::List, line);
             if (!Check(Token::Kind::RBracket) && !Check(Token::Kind::RChar)) {
                 do {
-                    expr->kids.push_back(ParseExpr());
+                    Attach(*expr, ParseExpr());
                 } while (Match(Token::Kind::Comma));
             }
             Consume(Token::Kind::RBracket, "']'");
             return expr;
         }
+        return MissingExpr();
+    }
+
+    std::unique_ptr<Expr> MissingExpr() {
+        const int line = Peek().line;
         Report(error::Code::PARSE_EXPECTED_EXPRESSION,
-            "expected expression in " + _name + ", got " + Spell(token), token.line);
+            "expected expression" + In(line) + ", got " + Spell(Peek()), line);
         if (!Check(Token::Kind::End) && !Check(Token::Kind::Newline) && !Check(Token::Kind::RBrace)) {
             ++_pos;
         }
-        return MakeExpr(Expr::Kind::Null, token.line);
+        return MakeExpr(Expr::Kind::Null, line);
     }
 
     // Куда можно присваивать. Call в этом списке — не «результат вызова»,
@@ -882,6 +953,14 @@ private:
     static bool Assignable(const Expr& expr) {
         return expr.kind == Expr::Kind::Name || expr.kind == Expr::Kind::Index || expr.kind == Expr::Kind::CharIndex ||
                expr.kind == Expr::Kind::Member || expr.kind == Expr::Kind::Deref || expr.kind == Expr::Kind::Call;
+    }
+
+    // Кладёт kid под parent. Дерево растёт и без рекурсии парсера: в a + b + c и в t[0][1][2] каждый
+    // следующий оператор становится корнем. Компилятор спускается на всю высоту, поэтому предел тот же.
+    void Attach(Expr& parent, std::unique_ptr<Expr> kid) {
+        parent.depth = std::max(parent.depth, kid->depth + 1);
+        CheckDepth(_depth + parent.depth, parent.line);
+        parent.kids.push_back(std::move(kid));
     }
 
     static std::unique_ptr<Expr> MakeExpr(Expr::Kind kind, int line) {
@@ -985,12 +1064,12 @@ private:
 
 }  // анонимное пространство имён
 
-error::Result<Program> parse(std::string_view source, std::string_view name) {
-    auto lexed = lex(source, name);
+error::Result<Program> parse(std::string_view source, const SourceMap& sources) {
+    auto lexed = lex(source, sources);
     if (lexed.error) {
         return {Program{}, std::move(lexed.error)};
     }
-    return Parser(std::move(lexed), std::string(name)).Run();
+    return Parser(std::move(lexed), sources).Run();
 }
 
 }  // пространство имён sme

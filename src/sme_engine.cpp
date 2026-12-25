@@ -2,6 +2,7 @@
 
 #include "sme_assert.h"
 #include "sme_compiler.h"
+#include "sme_limits.h"
 #include "sme_machine.h"
 #include "sme_parser.h"
 #include "sme_preprocess.h"
@@ -40,6 +41,13 @@ namespace sme
 	{
 		SME_ASSERT(log, "logging system is empty");
 		_state->log = std::move(log);
+	}
+
+
+	void Engine::SetMaxSteps(size_t steps)
+	{
+		_state->maxSteps = steps;
+		_state->ResetSteps();
 	}
 
 
@@ -157,8 +165,8 @@ namespace sme
 
 	// Повторный load не сбрасывает уже созданные глобалы: addGlobal выходит,
 	// если имя есть. #def проходит отдельным циклом и значение перезаписывает.
-	error::Error::Opt Engine::CompileUnit(const SourceUnit& unit, std::string_view name) {
-		auto parsed = parse(unit.source, name);
+	error::Error::Opt Engine::CompileUnit(const SourceUnit& unit) {
+		auto parsed = parse(unit.source, unit.sources);
 		if (parsed.error) {
 			return std::move(parsed.error);
 		}
@@ -208,8 +216,8 @@ namespace sme
 		for (const Literal& literal : unit.literals) {
 			env.constants.insert_or_assign(literal.name, literalValue(literal));
 		}
-		_state->sourceName = std::string(name);
-		auto compiled = compile(program, env, name);
+		_state->sources = unit.sources;
+		auto compiled = compile(program, env, unit.sources);
 		if (compiled.error) {
 			return std::move(compiled.error);
 		}
@@ -229,7 +237,7 @@ namespace sme
 		if (unit.error) {
 			return std::move(unit.error);
 		}
-		return CompileUnit(unit, path);
+		return CompileUnit(unit);
 	}
 
 
@@ -245,7 +253,7 @@ namespace sme
 		if (unit.error) {
 			return std::move(unit.error);
 		}
-		return CompileUnit(unit, name);
+		return CompileUnit(unit);
 	}
 
 
@@ -313,6 +321,20 @@ namespace sme
 			_state->ClearRuntimeError();
 		}
 		return result;
+	}
+
+	bool Engine::Cancel()
+	{
+		if (!IsStopped()) {
+			return false;
+		}
+		{
+			// Сначала снять со стека, потом разрушить: деструктор объекта хоста может снова обратиться к движку.
+			const RunState cancelled = std::move(_state->runStack.back());
+			_state->runStack.pop_back();
+		}
+		_state->ClearRuntimeError(); // ошибка из такого деструктора не должна достаться другому вызову
+		return true;
 	}
 
 	Value Engine::GlobalAt(size_t index) const
@@ -397,6 +419,7 @@ namespace sme
 			RuntimeError(error::Code::ENGINE_TABRESIZE_EXPECTS_TABLE, "tabresize expects a table");
 			return;
 		}
+		if (!TableFits(*this, size)) return;
 		std::get<TableHandle>(target)->resize(size, Value::Integer(0));
 	}
 

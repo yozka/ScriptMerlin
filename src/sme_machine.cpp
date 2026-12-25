@@ -1,6 +1,8 @@
 #include "sme_machine.h"
 
 #include "sme_assert.h"
+#include "sme_limits.h"
+#include "sme_number.h"
 #include "sme/sme_error.h"
 
 // Интерпретатор. execute крутит верхний кадр верхнего RunState, пока
@@ -245,6 +247,7 @@ Value Machine::Binary(Op op, const Value& lhs, const Value& rhs) {
     if (op == Op::Add && lhs.IsTable() && rhs.IsTable()) {
         const TableHandle& left = std::get<TableHandle>(lhs);
         const TableHandle& right = std::get<TableHandle>(rhs);
+        if (!TableFits(_engine, left->size() + right->size())) return Value::Null();
         auto joined = std::make_shared<Table>(*left);
         joined->insert(joined->end(), right->begin(), right->end());
         return Value(std::in_place_type<TableHandle>, std::move(joined));
@@ -257,6 +260,7 @@ Value Machine::Binary(Op op, const Value& lhs, const Value& rhs) {
             std::string rightStorage;
             const std::string& left = leftText ? *leftText : (leftStorage = lhs.CastString());
             const std::string& right = rightText ? *rightText : (rightStorage = rhs.CastString());
+            if (!StringFits(_engine, left.size() + right.size())) return Value::Null();
             std::string result;
             result.reserve(left.size() + right.size());
             result.append(left);
@@ -421,6 +425,11 @@ error::Result<Value> Machine::Run(size_t function, Arguments args) {
         frame.regs[i] = args[i];
     }
     const bool nested = _state.Running();
+    if (!nested) {
+        _state.ResetSteps();
+    } else if (!_state.TakeStep()) { // запас общий с внешним вызовом, иначе рекурсия через call() обошла бы предел
+        return {Value::Null(), _state.GetRuntimeError()};
+    }
     RunState fresh;
     fresh.frames.push_back(std::move(frame));
     _state.runStack.push_back(std::move(fresh));
@@ -469,6 +478,7 @@ error::Result<Value> Machine::Resume() {
         void Keep() { active = false; }
     } guard{_state};
     _state.runStack.back().paused = false;
+    _state.ResetSteps();
     auto result = Execute();
     if (result.error) {
         return {Value::Null(), std::move(result.error)};
@@ -502,36 +512,28 @@ std::string* mutableStringData(Value& value) {
     return nullptr;
 }
 
-bool reachesTable(const Value& value, const Table* target, std::vector<const Table*>& visited,
-    std::vector<const Value*>& visitedLinks) {
-    if (const auto* ref = std::get_if<IndexedReference>(&value)) {
-        if (!ref->container) return false;
-        if (ref->container.get() == target) return true;
-        return reachesTable(Value{ref->container}, target, visited, visitedLinks);
-    }
-    if (const auto* link = std::get_if<SharedValue>(&value)) {
-        if (!*link || std::find(visitedLinks.begin(), visitedLinks.end(), link->get()) != visitedLinks.end()) {
-            return false;
+// Окажется ли destination внутри самой себя, если положить в неё value. Обход без рекурсии:
+// вложенность таблиц ничем не ограничена.
+bool createsCycle(const Value& value, const TableHandle& destination) {
+    std::vector<const Table*> tables; // найденные таблицы, они же очередь обхода
+    std::vector<const Value*> links;  // пройденные SharedValue: их цепочка может замкнуться
+    auto visit = [&](const Value* item) {
+        while (const auto* link = std::get_if<SharedValue>(item)) {
+            item = link->get();
+            if (!item || std::find(links.begin(), links.end(), item) != links.end()) return;
+            links.push_back(item);
         }
-        visitedLinks.push_back(link->get());
-        return reachesTable(**link, target, visited, visitedLinks);
-    }
-    const auto* table = std::get_if<TableHandle>(&value);
-    if (!table || !*table) return false;
-    if (table->get() == target) return true;
-    if (std::find(visited.begin(), visited.end(), table->get()) != visited.end()) return false;
-    visited.push_back(table->get());
-    for (const Value& item : **table) {
-        if (reachesTable(item, target, visited, visitedLinks)) return true;
+        const Table* table = nullptr;
+        if (const auto* handle = std::get_if<TableHandle>(item)) table = handle->get();
+        else if (const auto* ref = std::get_if<IndexedReference>(item)) table = ref->container.get();
+        if (table && std::find(tables.begin(), tables.end(), table) == tables.end()) tables.push_back(table);
+    };
+    visit(&value);
+    for (size_t i = 0; i < tables.size(); ++i) {
+        if (tables[i] == destination.get()) return true;
+        for (const Value& item : *tables[i]) visit(&item);
     }
     return false;
-}
-
-bool createsCycle(const Value& value, const TableHandle& destination) {
-    if (!destination) return false;
-    std::vector<const Table*> visited;
-    std::vector<const Value*> visitedLinks;
-    return reachesTable(value, destination.get(), visited, visitedLinks);
 }
 
 }  // анонимное пространство имён
@@ -576,12 +578,18 @@ namespace {
 
 enum class NumberFormat { Unsupported, Int, Float };
 
+struct CastFormat {
+    NumberFormat number = NumberFormat::Unsupported; // какое число ждёт формат
+    size_t before = 0; // сколько символов printf напечатает до числа
+    size_t after = 0;  // и после него
+};
+
 // Формат каста пишет автор скрипта, а printf и scanf верят ему на слово: %s прочитал бы число
 // как адрес строки, а при чтении записал бы текст поверх int. Поэтому разрешено не больше одного
-// преобразования, и только числового. Возвращает, какое число ждёт формат.
+// преобразования, и только числового.
 // reading — формат для scanf, флагов и точности там не бывает. Буква l убирается: числа в скрипте
 // 32-битные, а %lf привычен по printf.
-NumberFormat checkFormat(std::string& format, bool reading) {
+CastFormat checkFormat(std::string& format, bool reading) {
     size_t i = 0;
     auto skip = [&](std::string_view allowed) {
         const size_t begin = i;
@@ -590,13 +598,16 @@ NumberFormat checkFormat(std::string& format, bool reading) {
     };
     auto oneOf = [](std::string_view letters, char letter) { return letters.find(letter) != std::string_view::npos; };
 
+    CastFormat result;
     NumberFormat kind = NumberFormat::Int;
     bool found = false;
     for (; i < format.size(); ++i) {
-        if (format[i] != '%') continue;
-        ++i;
-        if (i < format.size() && format[i] == '%') continue;
-        if (found) return NumberFormat::Unsupported;
+        const bool literal = format[i] != '%' || (++i < format.size() && format[i] == '%');
+        if (literal) {
+            ++(found ? result.after : result.before);
+            continue;
+        }
+        if (found) return {};
         found = true;
 
         const size_t flags = skip(reading ? "0" : "-+ #0");
@@ -604,17 +615,18 @@ NumberFormat checkFormat(std::string& format, bool reading) {
         const size_t dots = reading ? 0 : skip(".");
         const size_t precision = dots == 0 ? 0 : skip("0123456789");
         // Трёх цифр хватает: результат всё равно обрезается до 126 символов.
-        if (flags > 5 || width > 3 || dots > 1 || precision > 3) return NumberFormat::Unsupported;
+        if (flags > 5 || width > 3 || dots > 1 || precision > 3) return {};
         const size_t longs = skip("l");
-        if (i == format.size()) return NumberFormat::Unsupported;
+        if (i == format.size()) return {};
         if (oneOf("fFeEgGaA", format[i])) kind = NumberFormat::Float;
         // %c с шириной записал бы при чтении больше одного символа.
         else if (!oneOf("dixXou", format[i]) &&
-                 !(format[i] == 'c' && (!reading || flags + width == 0))) return NumberFormat::Unsupported;
+                 !(format[i] == 'c' && (!reading || flags + width == 0))) return {};
         i -= longs;
         format.erase(i, longs);
     }
-    return kind;
+    result.number = kind;
+    return result;
 }
 
 }  // анонимное пространство имён
@@ -633,27 +645,31 @@ Value Machine::Cast(uint16_t kind, const Value& value, std::string format) {
 
     if (kind == 2) {
         if (text) return Value::String(*text);
-        if (!integer && !real && !value.IsNull()) return Value::String(value.CastString());
+        if (!integer && !real && !value.IsNull()) {
+            std::string content = value.CastString();
+            return StringFits(_engine, content.size()) ? Value::String(std::move(content)) : Value::Null();
+        }
         if (format.empty()) format = real ? "%f" : "%i";
-        const NumberFormat expected = checkFormat(format, false);
-        if (expected == NumberFormat::Unsupported) return unsupported();
+        const CastFormat expected = checkFormat(format, false);
+        if (expected.number == NumberFormat::Unsupported) return unsupported();
         const int whole = integer ? *integer : 0;
         char buffer[127];
-        if (expected == NumberFormat::Float) {
-            std::snprintf(buffer, sizeof buffer, format.c_str(), real ? static_cast<double>(*real) : static_cast<double>(whole));
-        } else {
+        if (expected.number == NumberFormat::Int) {
             std::snprintf(buffer, sizeof buffer, format.c_str(), real ? NarrowInt(*real) : whole);
+            return Value::String(buffer);
         }
-        return Value::String(buffer);
+        const int size = std::snprintf(buffer, sizeof buffer, format.c_str(), real ? static_cast<double>(*real) : static_cast<double>(whole));
+        std::string content = buffer;
+        RestorePoint(content, expected.before, static_cast<size_t>(size) - expected.after);
+        return Value::String(std::move(content));
     }
 
     if (text) {
         if (format.empty()) format = kind == 0 ? "%i" : "%f";
-        const NumberFormat expected = checkFormat(format, true);
+        const NumberFormat expected = checkFormat(format, true).number;
         if (expected == NumberFormat::Unsupported) return unsupported();
         if (expected == NumberFormat::Float) {
-            float parsed = 0.f;
-            std::sscanf(text->c_str(), format.c_str(), &parsed);
+            const float parsed = ScanFloat(*text, format);
             return kind == 0 ? Value::Integer(NarrowInt(parsed)) : Value::Float(parsed);
         }
         int parsed = 0;
@@ -688,6 +704,7 @@ error::Result<Value> Machine::CallTableMethod(const TableHandle& table, std::str
         if (createsCycle(incoming, table)) {
             return fail(error::Code::VM_CYCLIC_TABLE_OWNERSHIP, "cyclic table ownership is not supported");
         }
+        if (!TableFits(_engine, table->size() + 1)) return {Value::Null(), _state.GetRuntimeError()};
         table->push_back(std::move(incoming));
         return error::Result<Value>{Value::Integer(static_cast<int>(table->size()))};
     }
@@ -741,7 +758,6 @@ error::Result<std::optional<Value>> Machine::Execute() {
         }
         const Instruction& ins = chunk.code[frame.ip];
         frame.currentInstruction = frame.ip;
-        frame.currentLine = ins.line;
 
         auto bump = [&] { frame.ip++; };
         auto write = [&](uint16_t slot, Value value) { frame.regs[slot] = std::move(value); };
@@ -842,16 +858,19 @@ error::Result<std::optional<Value>> Machine::Execute() {
         case Op::Jump:
             frame.ip = ins.a;
             break;
-        case Op::JumpIfFalse:
-        case Op::JumpIfTrue: {
-            bool flag = _state.Truthy(fastReg(frame, ins.a));
-            if ((ins.op == Op::JumpIfFalse && !flag) || (ins.op == Op::JumpIfTrue && flag)) {
-                frame.ip = ins.b;
-            } else {
-                bump();
-            }
+        case Op::JumpBack:
+            if (!_state.TakeStep()) return pendingError();
+            frame.ip = ins.a;
             break;
-        }
+        case Op::JumpIfFalse:
+            if (_state.Truthy(fastReg(frame, ins.a))) bump();
+            else frame.ip = ins.b;
+            break;
+        case Op::JumpIfTrue:
+            if (!_state.TakeStep()) return pendingError();
+            if (_state.Truthy(fastReg(frame, ins.a))) frame.ip = ins.b;
+            else bump();
+            break;
         case Op::JumpIfCmpFalse: {
             const Value& lhs = fastReg(frame, ins.a);
             const Value& rhs = fastReg(frame, ins.b);
@@ -955,6 +974,7 @@ error::Result<std::optional<Value>> Machine::Execute() {
             break;
         }
         case Op::IncJumpLe: {
+            if (!_state.TakeStep()) return pendingError();
             const Value& limit = fastReg(frame, ins.b);
             Value& counter = frame.regs[ins.a];
             if (const auto* left = std::get_if<int>(&counter); left) {
@@ -1004,6 +1024,7 @@ error::Result<std::optional<Value>> Machine::Execute() {
                 break;
             }
             if (ins.b >= _state.functions.size()) return failure(error::Code::VM_INTERNAL_FUNCTION_FAULT, "internal function fault");
+            if (!_state.TakeStep()) return pendingError();
             const Chunk& callee = _state.functions[ins.b];
             Frame next;
             next.function = ins.b;
@@ -1287,6 +1308,7 @@ error::Result<std::optional<Value>> Machine::Execute() {
                 return item.name == name;
             });
             if (function != _state.functions.end()) {
+                if (!_state.TakeStep()) return pendingError();
                 const auto index = static_cast<size_t>(std::distance(_state.functions.begin(), function));
                 Frame next;
                 next.function = index;

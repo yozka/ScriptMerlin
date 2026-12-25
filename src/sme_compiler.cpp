@@ -22,12 +22,12 @@ public:
     FunctionCompiler(const Function& function,
                      const std::unordered_map<std::string, uint16_t>& functions,
                      const CompileEnv& env,
-                     std::string_view source,
+                     const SourceMap& sources,
                      error::Error::Opt& error)
         : _function(function)
         , _functions(functions)
         , _env(env)
-        , _source(source)
+        , _sources(sources)
         , _error(error) {}
 
     std::optional<Chunk> Run() {
@@ -69,7 +69,7 @@ private:
     const Function& _function;
     const std::unordered_map<std::string, uint16_t>& _functions;
     const CompileEnv& _env;
-    std::string _source;
+    const SourceMap& _sources;
     error::Error::Opt& _error;
     bool _failed = false;
     std::unordered_map<std::string, uint16_t> _locals;
@@ -86,10 +86,8 @@ private:
     void Report(error::Code code, std::string message, int line = 0) {
         _failed = true;
         if (_error) return;
-        error::Location location;
-        location.source = _source;
+        error::Location location = _sources.Locate(line);
         location.function = _function.name;
-        location.line = line;
         _error.emplace(code, std::move(message), std::move(location));
     }
 
@@ -134,9 +132,27 @@ private:
         }
     }
 
+    // Следующая ветка цепочки else if. nullptr — цепочка кончилась. Предел вложенности таких цепочек
+    // не касается, они бывают длинными, поэтому проходятся в цикле, а не рекурсией.
+    static const Stmt* ElseIf(const Stmt& stmt) {
+        const bool chained = stmt.elseBody.size() == 1 && stmt.elseBody[0]->kind == Stmt::Kind::If;
+        return chained ? stmt.elseBody[0].get() : nullptr;
+    }
+
+    // Объявляет все локалы оператора вместе с вложенными. Собственно сбор — в CollectBranch.
+    void Collect(const Stmt& first) {
+        const Stmt* stmt = &first;
+        while (const Stmt* next = ElseIf(*stmt)) {
+            CollectBranch(*stmt);
+            stmt = next;
+        }
+        CollectBranch(*stmt);
+        for (const auto& child : stmt->elseBody) Collect(*child);
+    }
+
     // Второй var с тем же именем — ошибка. Параметр и var с тем же именем тоже.
     // Присваивание в новое имя локал создаёт, var для этого не обязателен.
-    void Collect(const Stmt& stmt) {
+    void CollectBranch(const Stmt& stmt) {
         if (_error) return;
         if (stmt.kind == Stmt::Kind::Var) {
             Declare(stmt.name, stmt.line);
@@ -150,7 +166,6 @@ private:
         if (stmt.expr2) CollectExpr(*stmt.expr2);
         if (stmt.expr3) CollectExpr(*stmt.expr3);
         for (const auto& child : stmt.body) Collect(*child);
-        for (const auto& child : stmt.elseBody) Collect(*child);
     }
 
     // int n; без значения начинается с 0, str s; — с пустой строки, как глобал того же типа.
@@ -209,7 +224,7 @@ private:
         ins.c = c;
         ins.d = d;
         ins.e = e;
-        ins.line = static_cast<uint16_t>(line > 0 && line <= 65535 ? line : 1);
+        ins.line = line;
         _code.push_back(ins);
         return static_cast<uint16_t>(_code.size() - 1);
     }
@@ -937,11 +952,10 @@ private:
     }
 
     void CompileGoto(const Stmt& stmt) {
-        uint16_t jump = Emit(Op::Jump, 0, 0, 0, 0, 0, stmt.line);
         if (auto it = _labels.find(stmt.name); it != _labels.end()) {
-            _code[jump].a = it->second;
+            Emit(Op::JumpBack, it->second, 0, 0, 0, 0, stmt.line);
         } else {
-            _pendingGotos[stmt.name].push_back(jump);
+            _pendingGotos[stmt.name].push_back(Emit(Op::Jump, 0, 0, 0, 0, 0, stmt.line));
         }
     }
 
@@ -954,17 +968,16 @@ private:
         }
     }
 
-    void CompileIf(const Stmt& stmt) {
-        const uint16_t jumpFalse = CompileConditionJumpFalse(*stmt.expr, stmt.line);
-        CompileBody(stmt.body);
-        if (stmt.hasElse) {
-            uint16_t jumpEnd = Emit(Op::Jump, 0, 0, 0, 0, 0, stmt.line);
+    void CompileIf(const Stmt& first) {
+        std::vector<uint16_t> jumpsToEnd; // из каждой ветки в конец всей цепочки
+        for (const Stmt* stmt = &first; stmt; stmt = ElseIf(*stmt)) {
+            const uint16_t jumpFalse = CompileConditionJumpFalse(*stmt->expr, stmt->line);
+            CompileBody(stmt->body);
+            if (stmt->hasElse) jumpsToEnd.push_back(Emit(Op::Jump, 0, 0, 0, 0, 0, stmt->line));
             PatchConditionJump(jumpFalse, Here());
-            CompileBody(stmt.elseBody);
-            _code[jumpEnd].a = Here();
-        } else {
-            PatchConditionJump(jumpFalse, Here());
+            if (!ElseIf(*stmt)) CompileBody(stmt->elseBody);
         }
+        for (uint16_t jump : jumpsToEnd) _code[jump].a = Here();
     }
 
     void CompileWhile(const Stmt& stmt) {
@@ -976,7 +989,7 @@ private:
         for (uint16_t jump : _loops.back().continues) {
             _code[jump].a = step;
         }
-        Emit(Op::Jump, start, 0, 0, 0, 0, stmt.line);
+        Emit(Op::JumpBack, start, 0, 0, 0, 0, stmt.line);
         uint16_t end = Here();
         PatchConditionJump(jumpFalse, end);
         for (uint16_t jump : _loops.back().breaks) {
@@ -1052,7 +1065,7 @@ private:
             Emit(Op::LoadGlobal, loaded, index, 0, 0, 0, stmt.line);
             Emit(Op::Add, loaded, loaded, one, 0, 0, stmt.line);
             Emit(Op::StoreGlobal, index, loaded, 0, 0, 0, stmt.line);
-            Emit(Op::Jump, condIp, 0, 0, 0, 0, stmt.line);
+            Emit(Op::JumpBack, condIp, 0, 0, 0, 0, stmt.line);
         } else {
             Emit(Op::IncJumpLe, index, end, bodyIp, 0, 0, stmt.line);
         }
@@ -1083,7 +1096,7 @@ private:
         if (stmt.expr3) {
             CompileExpr(*stmt.expr3);
         }
-        Emit(Op::Jump, start, 0, 0, 0, 0, stmt.line);
+        Emit(Op::JumpBack, start, 0, 0, 0, 0, stmt.line);
         uint16_t end = Here();
         if (hasCond) {
             PatchConditionJump(jumpFalse, end);
@@ -1123,16 +1136,14 @@ private:
 
 }  // анонимное пространство имён
 
-error::Result<std::vector<Chunk>> compile(const Program& program, const CompileEnv& env, std::string_view source) {
+error::Result<std::vector<Chunk>> compile(const Program& program, const CompileEnv& env, const SourceMap& sources) {
     error::Result<std::vector<Chunk>> result;
     std::unordered_map<std::string, uint16_t> functions;
     for (const Function& function : program.functions) {
         if (functions.contains(function.name)) {
             if (!result.error) {
-                error::Location location;
-                location.source = source;
+                error::Location location = sources.Locate(function.line);
                 location.function = function.name;
-                location.line = function.line;
                 result.error.emplace(error::Code::COMPILATION_DUPLICATE_FUNCTION,
                     "duplicate function '" + function.name + "'", std::move(location));
             }
@@ -1145,7 +1156,7 @@ error::Result<std::vector<Chunk>> compile(const Program& program, const CompileE
     result.reserve(program.functions.size());
     for (const Function& function : program.functions) {
         if (result.error) break;
-        if (auto chunk = FunctionCompiler(function, functions, env, source, result.error).Run()) {
+        if (auto chunk = FunctionCompiler(function, functions, env, sources, result.error).Run()) {
             result.push_back(std::move(*chunk));
         }
     }

@@ -35,9 +35,7 @@ size_t State::FreshReferenceId() {
 }
 
 error::Error State::MakeRuntimeError(error::Code code, std::string text) const {
-    error::Location location;
-    location.source = sourceName;
-
+    error::Location location = sources.Locate(0);
     std::vector<error::StackFrame> stack;
     for (const RunState& run : runStack) {
         for (const Frame& frame : run.frames) {
@@ -45,20 +43,12 @@ error::Error State::MakeRuntimeError(error::Code code, std::string text) const {
                 continue;
             }
             const Chunk& chunk = functions[frame.function];
-            error::StackFrame item;
-            item.source = sourceName;
-            item.function = chunk.name;
-            if (frame.currentInstruction < chunk.code.size()) {
-                item.instruction = frame.currentInstruction;
-                item.line = frame.currentLine;
-            }
-            stack.push_back(item);
-            if (!runStack.empty() && &run == &runStack.back() && !run.frames.empty() &&
-                &frame == &run.frames.back()) {
-                location.function = chunk.name;
-                location.instruction = item.instruction;
-                location.line = item.line;
-            }
+            const bool known = frame.currentInstruction < chunk.code.size();
+            error::Location place = sources.Locate(known ? chunk.code[frame.currentInstruction].line : 0);
+            place.function = chunk.name;
+            if (known) place.instruction = frame.currentInstruction;
+            stack.push_back({place.source, place.function, place.line, place.instruction});
+            if (&run == &runStack.back() && &frame == &run.frames.back()) location = std::move(place);
         }
     }
     return error::Error(code, std::move(text), std::move(location), std::move(stack));
@@ -96,6 +86,12 @@ void State::RecordRuntimeError(const error::Error& error) {
     }
 }
 
+
+bool State::OutOfSteps() {
+    RecordRuntimeError(error::Code::VM_TOO_MANY_STEPS,
+        "script runs too long, the limit is " + std::to_string(maxSteps) + " steps");
+    return false;
+}
 
 // Ссылка истинна сама по себе, независимо от значения, на которое указывает.
 bool State::Truthy(const Value& value) const {

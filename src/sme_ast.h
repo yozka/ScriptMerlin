@@ -2,6 +2,7 @@
 
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace sme {
@@ -42,6 +43,7 @@ struct Expr {
                          // у NewObj kids — аргументы «конструктора»
     std::string format;  // формат printf для каста, например "%02i" или "%.2f"
     std::vector<std::unique_ptr<Expr>> kids;
+    int depth = 1;       // уровней в поддереве вместе с этим узлом, см. Parser::Attach
 };
 
 // Вид переменной из объявления int/float/str/tab/ref/ptr/var. От него зависит начальное
@@ -65,6 +67,15 @@ struct Stmt {
     std::vector<std::unique_ptr<Stmt>> body;
     std::vector<std::unique_ptr<Stmt>> elseBody;
     bool hasElse = false;
+
+    // Цепочка else if бывает длинной: switch в языке нет. Предел вложенности её не касается, поэтому
+    // она освобождается в цикле, а не деструктором внутри деструктора.
+    ~Stmt() {
+        while (elseBody.size() == 1) {
+            auto rest = std::move(elseBody.front()->elseBody);
+            elseBody = std::move(rest);
+        }
+    }
 };
 
 struct Function {

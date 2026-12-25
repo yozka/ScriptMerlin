@@ -1,6 +1,7 @@
 #pragma once
 
 #include "sme/sme_error.h"
+#include "sme_source_map.h"
 
 #include <cstdint>
 #include <optional>
@@ -46,6 +47,6 @@ struct Token {
 
 // Разобрать исходник в токены. Комментарии здесь уже не режутся,
 // если текст прошёл препроцессор: тот снимает их сам.
-error::Result<std::vector<Token>> lex(std::string_view source, std::string_view name);
+error::Result<std::vector<Token>> lex(std::string_view source, const SourceMap& sources);
 
 }  // пространство имён sme

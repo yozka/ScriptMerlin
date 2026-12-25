@@ -53,6 +53,12 @@ namespace sme
 		void SetFileSystem(files::IFileSystem::Ptr files);
 		void SetLog(log::ILogging::Ptr log);
 		
+		// Предел шагов на один Call или Resume. За пределом скрипт получает ошибку, поэтому
+		// бесконечный цикл не подвесит приложение. Шаг — итерация цикла или вызов скриптовой функции.
+		// По умолчанию SME_MAX_STEPS, 0 — без предела. Скрипт, который уже выполняется, сразу получает
+		// новый запас шагов.
+		void SetMaxSteps(size_t steps);
+		
 	public:
 		// Натив виден скрипту как обычная функция. Повторное имя — ошибка.
 		void RegisterFn(std::string name, NativeFn function);
@@ -93,10 +99,14 @@ namespace sme
 		// Недостающие аргументы приходят как null, лишние отбрасываются — как при
 		// вызове скрипт→скрипт. Result содержит значение или первую runtime-ошибку.
 		error::Result<Value> Call(std::string_view function, Arguments args = {});
-		// Скрипт стоит на stop и ждёт Resume. Вызовы хоста во время паузы её не снимают.
+		// Скрипт стоит на stop и ждёт Resume или Cancel. Вызовы хоста во время паузы её не снимают.
 		// Сам stop внутри вложенного вызова (скрипт → натив → Call) — ошибка выполнения.
 		bool IsStopped() const;
 		error::Result<Value> Resume();
+		// Отменяет тот вызов, который продолжил бы Resume. Его локальные переменные освобождаются,
+		// глобальные остаются такими, какими он их оставил. false — отменять нечего.
+		// Перед загрузкой нового скрипта отменяют все: while (engine.Cancel()) {}
+		bool Cancel();
 		Value GlobalAt(size_t index) const;
 		
 	public:
@@ -104,7 +114,7 @@ namespace sme
 		void RuntimeError(const error::Code code, const std::string& text);
 		
 	private:
-		error::Error::Opt CompileUnit(const struct SourceUnit& unit, std::string_view name);
+		error::Error::Opt CompileUnit(const struct SourceUnit& unit);
 		error::Result<Value> Invoke(size_t index, Arguments args);
 		std::unique_ptr<State> _state;
 	};

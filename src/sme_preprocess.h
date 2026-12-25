@@ -2,6 +2,7 @@
 
 #include "sme/sme_error.h"
 #include "sme/sme_filesystem.h"
+#include "sme_source_map.h"
 
 #include <optional>
 #include <string>
@@ -27,6 +28,7 @@ namespace sme
 	{
 		std::string source;
 		std::vector<Literal> literals;
+		SourceMap sources; // из какого файла каждая строка source
 	};
 
 	error::Result<SourceUnit> PreprocessFile(const files::IFileSystem::Ptr& files, const std::string& path);
