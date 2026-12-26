@@ -7,7 +7,6 @@
 #include "sme_source_map.h"
 
 #include <cstdint>
-#include <limits>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -68,7 +67,7 @@ enum class Op : uint8_t {
     GetProp,      // r[a] = r[b].имя(константа c)
     SetProp,      // r[a].имя(константа b) = r[c]
     CallMethod,   // r[a] = r[b].имя(константа c)(r[d] .. count e)
-    CallName,     // r[a] = имя(константа b)(r[c] .. count d); неизвестное имя даёт int 0
+    CallName,     // r[a] = имя(константа b)(r[c] .. count d); неизвестное имя даёт int 0 и предупреждение в лог
     MakeRefLocal, // r[a] = &локал[b] текущего кадра
     MakeRefGlobal,// r[a] = &глобал[b]
     MakeRefIndex, // r[a] = &r[b][r[c]]
@@ -131,7 +130,9 @@ struct Frame {
 // не смешивая свои кадры с паузой нижнего вызова.
 struct RunState {
     std::vector<Frame> frames;
-    bool paused = false; // стоит на stop и ждёт Resume
+    // Стоит на stop и ждёт Resume. Вызов хоста во время паузы самостоятельный, а не вложенный:
+    // остановленный скрипт его результата не ждёт.
+    bool paused = false;
 };
 
 struct State
@@ -149,27 +150,13 @@ struct State
     std::vector<RunState> runStack;
     size_t frameSerial = 1;
     size_t referenceSerial = 1;
-    size_t maxSteps = SME_MAX_STEPS; // 0 — без предела
-    uint64_t stepsLeft = 0;          // запас шагов на текущий вызов хоста, вложенные вызовы тратят его же
+    uint64_t maxSteps = SME_MAX_STEPS;
+    // Запас шагов на текущий вызов хоста, вложенные вызовы тратят его же. Шаг — итерация цикла или вызов
+    // скриптовой функции. Без них код закончится сам, поэтому остальные инструкции ничего не считают.
+    uint64_t stepsLeft = 0;
     SourceMap sources{"script"};
     bool hasRuntimeError = false;
     error::Error::Opt runtimeError;
-
-    // Скрипт выполняется прямо сейчас, а не стоит на stop. Вызов хоста во время паузы
-    // самостоятельный: остановленный скрипт его результата не ждёт.
-    bool Running() const { return !runStack.empty() && !runStack.back().paused; }
-
-    // Полный запас шагов: хост начал вызов, продолжил его после stop или сменил предел.
-    void ResetSteps() { stepsLeft = maxSteps == 0 ? std::numeric_limits<uint64_t>::max() : maxSteps; }
-
-    // Тратит шаг: итерацию цикла или вызов скриптовой функции. Без них код закончится сам,
-    // поэтому остальные инструкции ничего не считают. false — шаги кончились, ошибка уже записана.
-    bool TakeStep() {
-        if (stepsLeft == 0) return OutOfSteps();
-        --stepsLeft;
-        return true;
-    }
-    bool OutOfSteps();
 
     // Локал, на который указывает ссылка. nullptr, если его кадр уже завершился.
     Value* FindLocal(const LocalReference& reference);

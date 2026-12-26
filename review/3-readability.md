@@ -2,17 +2,17 @@
 
 Разделы идут от самых полезных к мелким. Если правка меняет поведение, это сказано отдельно. Номера строк соответствуют коду после исправления ошибок.
 
-Кое-что стоит сохранить как есть: описание инструкций в [sme_state.h:27](../src/sme_state.h#L27-L88), комментарии, которые объясняют причину, а не повторяют код, и структуру `Place` в компиляторе, где адрес цели присваивания вычисляется один раз.
+Кое-что стоит сохранить как есть: описание инструкций в [sme_state.h:26](../src/sme_state.h#L26-L87), комментарии, которые объясняют причину, а не повторяют код, и структуру `Place` в компиляторе, где адрес цели присваивания вычисляется один раз.
 
 ## 1. Разбить Machine::Execute
 
-Весь интерпретатор — одна функция на 609 строк ([sme_machine.cpp:752](../src/sme_machine.cpp#L752-L1360)). Понять одну инструкцию мешают соседние, а одинаковый код уже разошёлся по нескольким местам.
+Весь интерпретатор — одна функция на 647 строк ([sme_machine.cpp:766](../src/sme_machine.cpp#L766-L1412)). Понять одну инструкцию мешают соседние, а одинаковый код уже разошёлся по нескольким местам.
 
 | Что вынести | Где сейчас |
 |---|---|
-| `PushFrame`: создать кадр вызываемой функции | один и тот же код в [1042](../src/sme_machine.cpp#L1042-L1056) и [1326](../src/sme_machine.cpp#L1326-L1340) |
-| `CompareNumbers`: сравнить два числа | четыре копии: [892](../src/sme_machine.cpp#L892-L932), [942](../src/sme_machine.cpp#L942-L967), [975](../src/sme_machine.cpp#L975-L986), [993](../src/sme_machine.cpp#L993-L1020) |
-| Отдельные `case` для `GetProp`, `SetProp` и `CallMethod` | общий `case` с пятью проверками `ins.op`: [1119](../src/sme_machine.cpp#L1119-L1164) |
+| `PushFrame`: создать кадр вызываемой функции | один и тот же код в [1080](../src/sme_machine.cpp#L1080-L1094) и [1372](../src/sme_machine.cpp#L1372-L1386) |
+| `CompareNumbers`: сравнить два числа | четыре копии: [922](../src/sme_machine.cpp#L922-L962), [972](../src/sme_machine.cpp#L972-L997), [1005](../src/sme_machine.cpp#L1005-L1016), [1027](../src/sme_machine.cpp#L1027-L1054) |
+| Отдельные `case` для `GetProp`, `SetProp` и `CallMethod` | общий `case` с пятью проверками `ins.op`: [1158](../src/sme_machine.cpp#L1158-L1204) |
 
 Например:
 
@@ -34,13 +34,13 @@ void Machine::PushFrame(size_t function, Arguments args, uint16_t dest) {
 
 ## 2. Убрать вторую копию арифметики
 
-`Machine::Binary` повторяет для целых всё, что уже делает `IntBinary` ([sme_machine.cpp:301](../src/sme_machine.cpp#L301-L403) и [69](../src/sme_machine.cpp#L69-L117)). После проверки, что оба операнда числа, хватит одной строки, и около 60 строк ниже не нужны:
+`Machine::Binary` повторяет для целых всё, что уже делает `IntBinary` ([sme_machine.cpp:309](../src/sme_machine.cpp#L309-L411) и [68](../src/sme_machine.cpp#L68-L116)). После проверки, что оба операнда числа, хватит одной строки, и около 60 строк ниже не нужны:
 
 ```cpp
 if (!lhs.IsFloat() && !rhs.IsFloat()) return IntBinary(op, *lhs.AsInteger(), *rhs.AsInteger());
 ```
 
-Три функции проверки переполнения ([34](../src/sme_machine.cpp#L34-L67)) заменяет одна, если считать в `int64_t`:
+Три функции проверки переполнения ([33](../src/sme_machine.cpp#L33-L66)) заменяет одна, если считать в `int64_t`:
 
 ```cpp
 Value Machine::CheckedInt(int64_t result) {
@@ -60,15 +60,15 @@ case Op::Add: return CheckedInt(int64_t{x} + y);
 
 Сделано вместе с исправлением ошибок [1.2](1-errors.md#12-stop-во-вложенном-вызове-портит-стек) и [3.2](1-errors.md#32-ошибка-одного-скрипта-достаётся-другому): пауза хранится в поле `RunState::paused`.
 
-Осталось объединить `Run` и `Resume`: структура `Guard` и обработка результата в них почти совпадают ([sme_machine.cpp:437](../src/sme_machine.cpp#L437-L462), [470](../src/sme_machine.cpp#L470-L491)).
+Осталось объединить `Run` и `Resume`: структура `Guard` и обработка результата в них почти совпадают ([sme_machine.cpp:450](../src/sme_machine.cpp#L450-L475), [483](../src/sme_machine.cpp#L483-L504)).
 
 ## 4. Проверять ошибку там, где она возникает
 
-Сделано вместе с исправлением [ошибки 2.1](1-errors.md#21-после-ошибки-скрипт-выполняется-дальше): ошибку возвращает та инструкция, в которой она возникла. На переходах и в циклах проверки больше нет. Забытую проверку в Debug поймает ассерт в начале цикла: [sme_machine.cpp:761](../src/sme_machine.cpp#L761).
+Сделано вместе с исправлением [ошибки 2.1](1-errors.md#21-после-ошибки-скрипт-выполняется-дальше): ошибку возвращает та инструкция, в которой она возникла. На переходах и в циклах проверки больше нет. Забытую проверку в Debug поймает ассерт в начале цикла: [sme_machine.cpp:775](../src/sme_machine.cpp#L775).
 
 Одна проверка в начале цикла была бы короче, но она выполнялась бы на каждой инструкции. По замерам это в среднем 1% времени, а на сортировке таблицы почти 4%.
 
-Осталось убрать поле `hasRuntimeError`: оно дублирует `runtimeError.has_value()` ([sme_state.h:155](../src/sme_state.h#L155-L156)).
+Осталось убрать поле `hasRuntimeError`: оно дублирует `runtimeError.has_value()` ([sme_state.h:158](../src/sme_state.h#L158-L159)).
 
 ## 5. Компилировать выражение сразу в нужный регистр
 
@@ -80,10 +80,10 @@ case Op::Add: return CheckedInt(int64_t{x} + y);
 
 | Сейчас | Где | Лучше |
 |---|---|---|
-| `65535` значит «формата нет» | [sme_compiler.cpp:811](../src/sme_compiler.cpp#L811), [sme_machine.cpp:1304](../src/sme_machine.cpp#L1304) | `constexpr uint16_t kNoFormat` |
-| Вид каста 0, 1, 2 | [sme_compiler.cpp:808](../src/sme_compiler.cpp#L808-L810), [sme_machine.cpp:637](../src/sme_machine.cpp#L637) | `enum class CastKind { Int, Float, Str }` |
-| `Kind::Null` с `intValue == 1` значит указатель | [sme_parser.cpp:849](../src/sme_parser.cpp#L849-L852), [sme_compiler.cpp:253](../src/sme_compiler.cpp#L253) | отдельный `Kind::Pointer` |
-| Метод `BinaryOp` принимает тип `BinaryOp` | [sme_compiler.cpp:1110](../src/sme_compiler.cpp#L1110) | `ToOpcode` |
+| `65535` значит «формата нет» | [sme_compiler.cpp:811](../src/sme_compiler.cpp#L811), [sme_machine.cpp:1345](../src/sme_machine.cpp#L1345) | `constexpr uint16_t kNoFormat` |
+| Вид каста 0, 1, 2 | [sme_compiler.cpp:808](../src/sme_compiler.cpp#L808-L810), [sme_machine.cpp:643](../src/sme_machine.cpp#L643) | `enum class CastKind { Int, Float, Str }` |
+| `Kind::Null` с `intValue == 1` значит указатель | [sme_parser.cpp:829](../src/sme_parser.cpp#L829-L832), [sme_compiler.cpp:248](../src/sme_compiler.cpp#L248) | отдельный `Kind::Pointer` |
+| Метод `BinaryOp` принимает тип `BinaryOp` | [sme_compiler.cpp:1113](../src/sme_compiler.cpp#L1113) | `ToOpcode` |
 | `Emit(Op::Copy, slot, arg, 0, 0, 0, line)` | весь компилятор | `Emit(line, Op::Copy, slot, arg)`, остальные поля по умолчанию |
 
 ## 7. Общая проверка аргументов в библиотеках
@@ -111,11 +111,11 @@ void RegisterCommonMath(Engine& engine, const std::string& prefix) {
 
 Поведение меняется: `sqrt("16")` станет ошибкой, а не нулём, как и предлагает [ошибка 2.10](1-errors.md#210-неверные-типы-и-опечатки-в-именах-не-видны).
 
-Функции `print` и `println` тоже совпадают полностью: [smelib_default.cpp:79](../src/smelib_default.cpp#L79-L100).
+Функции `print` и `println` тоже совпадают полностью: [smelib_default.cpp:91](../src/smelib_default.cpp#L91-L112).
 
 ## 8. Публичный API, о который легко споткнуться
 
-- **`Result<T>` наследуется от `T`** ([sme_error.h:188](../include/sme/sme_error.h#L188)). Из-за этого в коде появляется `std::move(static_cast<Value&>(result))` ([smelib_default.cpp:296](../src/smelib_default.cpp#L296)). Обычное поле с методом `Value()` читается проще.
+- **`Result<T>` наследуется от `T`** ([sme_error.h:188](../include/sme/sme_error.h#L188)). Из-за этого в коде появляется `std::move(static_cast<Value&>(result))` ([smelib_default.cpp:312](../src/smelib_default.cpp#L312)). Обычное поле с методом `Value()` читается проще.
 - **`Location` и `StackFrame` совпадают поле в поле** ([sme_error.h:147](../include/sme/sme_error.h#L147-L162)). Хватит одного типа.
 - **Результат загрузки можно забыть проверить.** `[[nodiscard]]` у `Load`, `LoadSource`, `Call` и `Resume` подскажет это при компиляции.
 
@@ -128,16 +128,15 @@ void RegisterCommonMath(Engine& engine, const std::string& prefix) {
 | Где | Написано | На самом деле |
 |---|---|---|
 | [README.md:121](../README.md#L121) | нативная функция получает разыменованные аргументы | ссылка приходит как есть, её раскрывает `engine.Follow` |
-| [sme_logging.h:8](../include/sme/sme_logging.h#L8-L9) | в лог попадают ошибки вызовов | туда пишут только `print` и `println` |
-| [sme_parser.cpp:216](../src/sme_parser.cpp#L216), [sme_engine.h:96](../include/sme/sme_engine.h#L96), [sme_engine.cpp:171](../src/sme_engine.cpp#L171-L172) | начальное значение глобала задаёт `#def` | так не работает, см. [ошибки, раздел 4](1-errors.md#4-правильный-код-не-загружается) |
-| [sme_compiler.cpp:8](../src/sme_compiler.cpp#L8) | временные регистры обнуляются перед каждым оператором | не обнуляются, об этом же говорит [комментарий ниже](../src/sme_compiler.cpp#L930-L932) |
+| [sme_parser.cpp:209](../src/sme_parser.cpp#L209), [sme_engine.h:96](../include/sme/sme_engine.h#L96), [sme_engine.cpp:171](../src/sme_engine.cpp#L171-L172) | начальное значение глобала задаёт `#def` | так не работает, см. [ошибки, раздел 4](1-errors.md#4-правильный-код-не-загружается) |
+| [sme_compiler.cpp:8](../src/sme_compiler.cpp#L8) | временные регистры обнуляются перед каждым оператором | не обнуляются, об этом же говорит [комментарий ниже](../src/sme_compiler.cpp#L928-L930) |
 
-В комментариях остались старые имена функций: `execute`, `collect`, `parseBinary`, `callIndex`, `loadSource`, `useLog`. Места: [sme_machine.cpp:7](../src/sme_machine.cpp#L7), [sme_compiler.cpp:5](../src/sme_compiler.cpp#L5), [sme_parser.cpp:7](../src/sme_parser.cpp#L7), [sme_engine.cpp:265](../src/sme_engine.cpp#L265), [smelib_default.cpp:284](../src/smelib_default.cpp#L284), [sme_logging.h:8](../include/sme/sme_logging.h#L8), [console/main.cpp:60](../console/main.cpp#L60).
+В комментариях остались старые имена функций: `execute`, `collect`, `parseBinary`, `callIndex`, `loadSource`. Места: [sme_machine.cpp:6](../src/sme_machine.cpp#L6), [sme_compiler.cpp:5](../src/sme_compiler.cpp#L5), [sme_parser.cpp:7](../src/sme_parser.cpp#L7), [sme_engine.cpp:266](../src/sme_engine.cpp#L266), [smelib_default.cpp:300](../src/smelib_default.cpp#L300), [console/main.cpp:60](../console/main.cpp#L60).
 
 ## 10. Неиспользуемый код
 
-- `Frame::supplied` записывается, но не читается: [sme_state.h:125](../src/sme_state.h#L125).
-- `Expr::Kind::Bool` и `boolValue` парсер не создаёт: [sme_ast.h:40](../src/sme_ast.h#L40), [sme_compiler.cpp:246](../src/sme_compiler.cpp#L246-L250).
+- `Frame::supplied` записывается, но не читается: [sme_state.h:124](../src/sme_state.h#L124).
+- `Expr::Kind::Bool` и `boolValue` парсер не создаёт: [sme_ast.h:40](../src/sme_ast.h#L40), [sme_compiler.cpp:241](../src/sme_compiler.cpp#L241-L245).
 - Четыре кода ошибок никто не возвращает: `PREPROCESSING_FAILURE`, `LEXING_FAILURE`, `PARSE_SYNTAX`, `COMPILATION_FAILURE`.
 - `gs_rand` всегда возвращает 0: [smelib_gs.cpp:276](../src/smelib_gs.cpp#L276). Если это заглушка для совместимости, нужен комментарий.
 
@@ -147,7 +146,7 @@ void RegisterCommonMath(Engine& engine, const std::string& prefix) {
 - Свободные функции названы по-разному: `compile`, `parse`, `trim`, но `PreprocessFile`, `JoinPath`. Стоит выбрать один стиль.
 - `smelib_filesystem` — не библиотека для скриптов, а реализация `IFileSystem`. Имя `sme_filesystem.cpp` не сбивало бы с толку.
 - Опечатка в параметре сборки: `SME_STANDART23` вместо `SME_STANDARD23` ([CMakeLists.txt:8](../CMakeLists.txt#L8)).
-- Неверное число аргументов в сообщениях: `tabresize` ждёт 2, а пишет 1 ([smelib_default.cpp:264](../src/smelib_default.cpp#L264)), `gs_atan2` тоже ([smelib_gs.cpp:219](../src/smelib_gs.cpp#L219)). Ещё в десяти сообщениях ошибка в числе: «1 arguments», «2 argument».
+- Неверное число аргументов в сообщениях: `tabresize` ждёт 2, а пишет 1 ([smelib_default.cpp:280](../src/smelib_default.cpp#L280)), `gs_atan2` тоже ([smelib_gs.cpp:219](../src/smelib_gs.cpp#L219)). Ещё в десяти сообщениях ошибка в числе: «1 arguments», «2 argument».
 
 ## 12. Тесты проверяют не то, что обещают
 
@@ -161,11 +160,11 @@ void RegisterCommonMath(Engine& engine, const std::string& prefix) {
 - Из 105 кодов ошибок, которые возвращает движок, 68 в тестах не упоминаются.
 - В 14 местах из 63 тесты не проверяют, что скрипт загрузился.
 - Файлы `test_errors.gs` и `test_math_fixed.gs` не запускаются. В первом используется `try/catch`, которого в языке нет.
-- Тесты выполняют 82% строк. Меньше всего покрыты `smelib_math.cpp` (63%), `sme_state.cpp` (64%) и `sme_machine.cpp` (73%).
+- Тесты выполняют 83% строк. Меньше всего покрыты `smelib_math.cpp` (63%), `sme_state.cpp` (65%) и `sme_machine.cpp` (74%).
 
 На исправленные ошибки из [списка](1-errors.md) тесты уже есть.
 
 ## 13. Сборка как подпроект
 
 - Пример и тесты включены по умолчанию даже при `add_subdirectory`, поэтому README просит отключать их вручную. Значение по умолчанию лучше брать из `PROJECT_IS_TOP_LEVEL` (CMake 3.21 и новее).
-- Архив GoogleTest скачивается без `URL_HASH` ([CMakeLists.txt:170](../CMakeLists.txt#L170-L174)), подмена останется незамеченной.
+- Архив GoogleTest скачивается без `URL_HASH` ([CMakeLists.txt:168](../CMakeLists.txt#L168-L172)), подмена останется незамеченной.

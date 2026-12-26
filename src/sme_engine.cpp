@@ -2,7 +2,6 @@
 
 #include "sme_assert.h"
 #include "sme_compiler.h"
-#include "sme_limits.h"
 #include "sme_machine.h"
 #include "sme_parser.h"
 #include "sme_preprocess.h"
@@ -11,6 +10,7 @@
 // Движок: связывает препроцессор, компиляцию и вызовы VM.
 
 #include <algorithm>
+#include <limits>
 #include <optional>
 #include <utility>
 
@@ -46,8 +46,8 @@ namespace sme
 
 	void Engine::SetMaxSteps(size_t steps)
 	{
-		_state->maxSteps = steps;
-		_state->ResetSteps();
+		_state->maxSteps = steps == 0 ? std::numeric_limits<uint64_t>::max() : steps;
+		_state->stepsLeft = _state->maxSteps;
 	}
 
 
@@ -221,6 +221,7 @@ namespace sme
 		for (const Literal& literal : unit.literals) {
 			env.constants.insert_or_assign(literal.name, literalValue(literal));
 		}
+		env.log = _state->log;
 		_state->sources = unit.sources;
 		auto compiled = compile(program, env, unit.sources);
 		if (compiled.error) {
@@ -264,7 +265,7 @@ namespace sme
 
 	// Общий путь call и callIndex: выполнить и вернуть владеющее значение либо ошибку.
 	error::Result<Value> Engine::Invoke(size_t index, Arguments args) {
-		const bool nested = _state->Running();
+		const bool nested = !_state->runStack.empty() && !IsStopped();
 		if (!nested) {
 			_state->ClearRuntimeError();
 		} else if (_state->hasRuntimeError) {
@@ -283,7 +284,8 @@ namespace sme
 
 	error::Result<Value> Engine::Call(std::string_view function, Arguments args)
 	{
-		if (!_state->Running()) {
+		const bool nested = !_state->runStack.empty() && !IsStopped();
+		if (!nested) {
 			_state->ClearRuntimeError();
 		} else if (_state->hasRuntimeError) {
 			return {Value::Null(), _state->GetRuntimeError()};
@@ -294,7 +296,7 @@ namespace sme
 		if (it == _state->functions.end()) {
 			error::Error error = _state->MakeRuntimeError(error::Code::ENGINE_UNKNOWN_FUNCTION,
 				"unknown function '" + std::string(function) + "'");
-			if (_state->Running()) {
+			if (nested) {
 				_state->RecordRuntimeError(error.Code(), error.Message());
 				return {Value::Null(), _state->GetRuntimeError()};
 			}
@@ -372,7 +374,8 @@ namespace sme
 	}
 
 	error::Result<Value> Engine::CallIndex(size_t index, Arguments args) {
-		if (!_state->Running()) {
+		const bool nested = !_state->runStack.empty() && !IsStopped();
+		if (!nested) {
 			_state->ClearRuntimeError();
 		} else if (_state->hasRuntimeError) {
 			return {Value::Null(), _state->GetRuntimeError()};
@@ -380,7 +383,7 @@ namespace sme
 		if (index >= _state->functions.size()) {
 			error::Error error = _state->MakeRuntimeError(error::Code::ENGINE_FUNCTION_INDEX_OUT_OF_RANGE,
 				"function index is out of range");
-			if (_state->Running()) {
+			if (nested) {
 				_state->RecordRuntimeError(error.Code(), error.Message());
 				return {Value::Null(), _state->GetRuntimeError()};
 			}
@@ -424,7 +427,11 @@ namespace sme
 			RuntimeError(error::Code::ENGINE_TABRESIZE_EXPECTS_TABLE, "tabresize expects a table");
 			return;
 		}
-		if (!TableFits(*this, size)) return;
+		if (size > SME_MAX_TABLE_SIZE) {
+			RuntimeError(error::Code::VM_TABLE_TOO_LARGE,
+				"table is too large, the limit is " + std::to_string(SME_MAX_TABLE_SIZE) + " elements");
+			return;
+		}
 		std::get<TableHandle>(target)->resize(size, Value::Integer(0));
 	}
 

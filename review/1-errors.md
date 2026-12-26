@@ -54,15 +54,15 @@ func main() { a=1; b=2; c=3; d=4; e=5; x = call(gs_fid("p")); return 100 + a; }
 - **Макросы.** Все вместе могут добавить в скрипт не больше `SME_MAX_MACRO_SIZE` байт. Предела на одну строку мало: скрипт в 5 КБ, где строка с длинным макросом повторена 1000 раз, занимал больше 1,5 ГБ.
 - **`else if` и таблицы.** Предела нет, потому что рекурсии больше нет: цепочки `else if` разбираются в цикле, вложенные таблицы в цикле освобождаются и проверяются на цикл. В тексте таблицы уровни глубже `SME_MAX_NESTING_DEPTH` показываются как `[...]`.
 
-Со значениями по умолчанию загрузка занимает до 345 КБ стека в Debug и до 173 КБ в Release (Clang и GCC, macOS, arm64). Тесты: `Limits.NestingBeyondLimitIsLoadError`, `Limits.NestingWithinLimitWorks`, `Limits.TokensAfterErrorDoNotRecurse`, `Limits.ElseIfChainIsNotNesting`, `Limits.DeepTablesAreReleased`, `Limits.SharedTableSurvivesRelease`, `Limits.CycleIsFoundInDeepTable`, `Limits.TableTextStopsAtDepthLimit`, `Limits.MacroTextIsBounded`, `Limits.IncludeDepth`.
+Со значениями по умолчанию загрузка занимает до 370 КБ стека в Debug и до 190 КБ в Release (Clang и GCC, macOS, arm64). Тесты: `Limits.NestingBeyondLimitIsLoadError`, `Limits.NestingWithinLimitWorks`, `Limits.TokensAfterErrorDoNotRecurse`, `Limits.ElseIfChainIsNotNesting`, `Limits.DeepTablesAreReleased`, `Limits.SharedTableSurvivesRelease`, `Limits.CycleIsFoundInDeepTable`, `Limits.TableTextStopsAtDepthLimit`, `Limits.MacroTextIsBounded`, `Limits.IncludeDepth`.
 
-**Отдельно.** Прежний предел `SME_MAX_CALL_DEPTH` в Debug слишком велик для дополнительного потока: 64 вложенных `call()` занимают около 760 КБ, в 512 КБ помещаются 43. В Release хватает 305 КБ. Место занимает кадр `Machine::Execute`, поэтому поможет [разбиение этой функции](3-readability.md#1-разбить-machineexecute).
+**Отдельно.** Прежний предел `SME_MAX_CALL_DEPTH` в Debug слишком велик для дополнительного потока: 64 вложенных `call()` занимают около 830 КБ, в 512 КБ помещаются 38. В Release хватает 338 КБ. Место занимает кадр `Machine::Execute`, поэтому поможет [разбиение этой функции](3-readability.md#1-разбить-machineexecute).
 
 ### 1.4. Огромный размер или чужой тип завершают приложение
 
 Исключений в проекте нет и быть не должно: ошибки возвращаются в `Result`. Но в двух случаях стандартная библиотека не могла выполнить запрос, и приложение завершалось.
 
-**Размер — исправлено.** `tab(2147483647)`, `str(2147483647)` и `tabresize(&t, 2147483647)` просили от 2 до 86 ГБ. Теперь размер проверяется до выделения памяти ([sme_limits.h:18](../src/sme_limits.h#L18)), и скрипт получает ошибку `VM_TABLE_TOO_LARGE` или `VM_STRING_TOO_LONG`. Пределы `SME_MAX_TABLE_SIZE` и `SME_MAX_STRING_SIZE` проверяют `tab`, `str`, `tabresize`, `push`, `strexplode`, `+` и каст в строку. Литералы в скрипте и значения от приложения не проверяются. Общая память тоже не ограничена: много таблиц ниже предела могут занять её всю. Тесты: `Limits.TableSize`, `Limits.StringSize`, `Limits.RepeatedTableTextIsTooLong`.
+**Размер — исправлено.** `tab(2147483647)`, `str(2147483647)` и `tabresize(&t, 2147483647)` просили от 2 до 86 ГБ. Теперь размер проверяется до выделения памяти ([smelib_default.cpp:72](../src/smelib_default.cpp#L72)), и скрипт получает ошибку `VM_TABLE_TOO_LARGE` или `VM_STRING_TOO_LONG`. Пределы `SME_MAX_TABLE_SIZE` и `SME_MAX_STRING_SIZE` проверяют `tab`, `str`, `tabresize`, `push`, `strexplode`, `+` и каст в строку. Литералы в скрипте и значения от приложения не проверяются. Общая память тоже не ограничена: много таблиц ниже предела могут занять её всю. Тесты: `Limits.TableSize`, `Limits.StringSize`, `Limits.RepeatedTableTextIsTooLong`.
 
 **Чужой тип — исправлено.** Учебный объект `Counter` читал значение через `std::get<int>`, поэтому `counter.value = "abc"` завершал приложение исключением C++. С этого примера будут копировать код. Теперь тип проверяет `std::get_if` ([console/main.cpp:28](../console/main.cpp#L28), [42](../console/main.cpp#L42)), и скрипт получает обычную ошибку.
 
@@ -70,7 +70,7 @@ func main() { a=1; b=2; c=3; d=4; e=5; x = call(gs_fid("p")); return 100 + a; }
 
 Опечатка в шаге цикла подвешивала приложение, и прервать скрипт снаружи было нельзя. Так же действовала функция, которая дважды вызывает саму себя: глубина небольшая, а вызовов миллиарды.
 
-**Исправлено.** У каждого `Call` и `Resume` есть запас шагов. Когда он кончается, скрипт получает ошибку `VM_TOO_MANY_STEPS`, а движок работает дальше. Шаг — итерация цикла или вызов скриптовой функции ([sme_state.h:167](../src/sme_state.h#L167)), потому что код без них закончится сам. Переход назад компилируется в отдельную инструкцию `JumpBack`, поэтому `if`, `break` и `continue` ничего не считают. Предел `SME_MAX_STEPS` задаётся в CMake, по умолчанию это 10 миллионов. `Engine::SetMaxSteps` меняет его для одного движка. Тесты: `Limits.EndlessScriptIsError`, `Limits.StepsAreCountedExactly`, `Limits.StepsRestartForEveryHostCall`, `Limits.NestedCallsShareSteps`, `Limits.MaxStepsCanBeChanged`.
+**Исправлено.** У каждого `Call` и `Resume` есть запас шагов. Когда он кончается, скрипт получает ошибку `VM_TOO_MANY_STEPS`, а движок работает дальше. Шаг — итерация цикла или вызов скриптовой функции ([sme_state.h:154](../src/sme_state.h#L154)), потому что код без них закончится сам. Переход назад компилируется в отдельную инструкцию `JumpBack`, поэтому `if`, `break` и `continue` ничего не считают. Предел `SME_MAX_STEPS` задаётся в CMake, по умолчанию это 10 миллионов. `Engine::SetMaxSteps` меняет его для одного движка. Тесты: `Limits.EndlessScriptIsError`, `Limits.StepsAreCountedExactly`, `Limits.StepsRestartForEveryHostCall`, `Limits.NestedCallsShareSteps`, `Limits.MaxStepsCanBeChanged`.
 
 **Отдельно.** Шаги не измеряют время. 10 миллионов шагов заняли в замерах от 0,02 до 2 секунд в Release и до 46 секунд в Debug. Долгую нативную функцию предел не прервёт.
 
@@ -185,14 +185,12 @@ x = "abc"; p = &x; y = x; y[[0]] = 'Z';   // x становился "Zbc"
 |---|---|---|
 | `strupr(5)` | пустая строка | ошибка |
 | `sqrt("16")` | 0 | ошибка |
-| `prnitln("hello")` | 0 | хотя бы предупреждение |
-| `str(coutn)`, когда переменная называется `count` | `null` | хотя бы предупреждение |
 
-**Где:** функции библиотек читают аргументы через `ToString()`, `ToFloat()` и `ToInteger()`, которые при чужом типе молча возвращают значение по умолчанию ([sme_value.cpp:240](../src/sme_value.cpp#L240-L261)). Неизвестная функция: [sme_compiler.cpp:489](../src/sme_compiler.cpp#L489), [sme_machine.cpp:1353](../src/sme_machine.cpp#L1353). Неизвестная переменная: [sme_compiler.cpp:350](../src/sme_compiler.cpp#L350-L352).
+**Где:** функции библиотек читают аргументы через `ToString()`, `ToFloat()` и `ToInteger()`, которые при чужом типе молча возвращают значение по умолчанию ([sme_value.cpp:240](../src/sme_value.cpp#L240-L261)).
 
-**Исправление:** ноль вместо неизвестной функции описан в коде как намеренный, поэтому менять его не обязательно. Но при загрузке стоит писать в лог предупреждение: уровень `Level::Warning` уже есть и нигде не используется. Не опробовано.
+**Исправление:** проверять тип в самих функциях и возвращать ошибку, как уже делают `len`, `tab` и `strlen`. Не опробовано.
 
-**Уже исправлено:** `strexplode` принимает строку-разделитель, а `int("42")` и `float("1.5")` работают как касты, если приложение не зарегистрировало свои функции с такими именами. Тесты: `DefaultLibrary.StrexplodeAcceptsStringDelimiter`, `Cast.IntAndFloatWorkAsFunctions`.
+**Уже исправлено:** об опечатках в именах движок пишет в лог предупреждение с файлом и строкой, а результат прежний. Вызов `prnitln("hello")` даёт 0 и предупреждает каждый раз ([sme_machine.cpp:1399](../src/sme_machine.cpp#L1399)). Чтение `coutn` вместо `count` даёт null и предупреждает один раз, при загрузке ([sme_compiler.cpp:345](../src/sme_compiler.cpp#L345)). `strexplode` принимает строку-разделитель, а `int("42")` и `float("1.5")` работают как касты, если приложение не зарегистрировало свои функции с такими именами. Тесты: `Engine.UnknownFunctionCallIsLogged`, `Engine.UnknownVariableIsLoggedOnLoad`, `DefaultLibrary.StrexplodeAcceptsStringDelimiter`, `Cast.IntAndFloatWorkAsFunctions`.
 
 ### 2.11. Числа зависят от локали приложения
 
@@ -205,7 +203,7 @@ x = "abc"; p = &x; y = x; y[[0]] = 'Z';   // x становился "Zbc"
 | `strlwr("ПРИВЕТ")` | нечитаемые байты | `ПРИВЕТ` |
 | `#def A Р` | от буквы «Р» отрезана половина | `A` — это `Р` |
 
-**Исправлено.** Если в локали приложения запятая, движок при печати меняет её на точку ([sme_value.cpp:24](../src/sme_value.cpp#L24), [sme_machine.cpp:664](../src/sme_machine.cpp#L664)), а перед чтением числа делает обратную замену ([sme_machine.cpp:676](../src/sme_machine.cpp#L676)). Другие разделители, например персидский, не поддерживаются. `strupr` и `strlwr` меняют только латиницу, а препроцессор сам решает, что считать пробелом. Под русской и немецкой локалями 96 000 случайных кастов дали тот же результат, что в обычной. Тесты: `Locale.NumbersKeepPoint`, `Locale.RussianTextIsNotDamaged`.
+**Исправлено.** Если в локали приложения запятая, движок при печати меняет её на точку ([sme_value.cpp:24](../src/sme_value.cpp#L24), [sme_machine.cpp:675](../src/sme_machine.cpp#L675)), а перед чтением числа делает обратную замену ([sme_machine.cpp:687](../src/sme_machine.cpp#L687)). Другие разделители, например персидский, не поддерживаются. `strupr` и `strlwr` меняют только латиницу, а препроцессор сам решает, что считать пробелом. Под русской и немецкой локалями 96 000 случайных кастов дали тот же результат, что в обычной. Тесты: `Locale.NumbersKeepPoint`, `Locale.RussianTextIsNotDamaged`.
 
 ### 2.12. Большое дробное число превращается в int с неопределённым поведением
 
@@ -213,7 +211,7 @@ x = "abc"; p = &x; y = x; y[[0]] = 'Z';   // x становился "Zbc"
 
 **Где:** [sme_value.cpp:251](../src/sme_value.cpp#L251).
 
-**Исправление:** ограничивать диапазон или возвращать `def`. В VM такая проверка уже есть: [sme_machine.cpp:119](../src/sme_machine.cpp#L119). Не опробовано.
+**Исправление:** ограничивать диапазон или возвращать `def`. В VM такая проверка уже есть: [sme_machine.cpp:118](../src/sme_machine.cpp#L118). Не опробовано.
 
 ## 3. Сообщения об ошибках и состояние движка
 
@@ -246,7 +244,7 @@ x = "abc"; p = &x; y = x; y[[0]] = 'Z';   // x становился "Zbc"
 
 После `stop` сбросить скрипт было нечем, а `Load` отказывает, пока он не дойдёт до конца.
 
-**Исправлено.** `Engine::Cancel` снимает тот вызов, который продолжил бы `Resume` ([sme_engine.cpp:331](../src/sme_engine.cpp#L331)). Его локальные переменные освобождаются, глобальные остаются. Если на паузе несколько вызовов, все отменяет `while (engine.Cancel()) {}`. Тесты: `Stop.CancelDropsPausedCall`, `Stop.CancelStartsFromTheLast`, `Stop.HostDestructorMayUseEngineDuringCancel`.
+**Исправлено.** `Engine::Cancel` снимает тот вызов, который продолжил бы `Resume` ([sme_engine.cpp:333](../src/sme_engine.cpp#L333)). Его локальные переменные освобождаются, глобальные остаются. Если на паузе несколько вызовов, все отменяет `while (engine.Cancel()) {}`. Тесты: `Stop.CancelDropsPausedCall`, `Stop.CancelStartsFromTheLast`, `Stop.HostDestructorMayUseEngineDuringCancel`.
 
 ### 3.6. Ошибки регистрации теряются в Release
 
@@ -262,8 +260,8 @@ x = "abc"; p = &x; y = x; y[[0]] = 'Z';   // x становился "Zbc"
 
 | Скрипт | Сообщение | Причина | Исправление |
 |---|---|---|---|
-| `#def speed 5` вместе с `int speed;` | expected name, got integer | это ровно то, что советует сообщение [«use #def»](../src/sme_parser.cpp#L225) | разрешить `int speed = 5;`, не опробовано |
-| `#include"x.gs"` без пробела | unknown directive | после слова требуется пробел: [sme_preprocess.cpp:158](../src/sme_preprocess.cpp#L158) | не опробовано |
+| `#def speed 5` вместе с `int speed;` | expected name, got integer | это ровно то, что советует сообщение [«use #def»](../src/sme_parser.cpp#L218) | разрешить `int speed = 5;`, не опробовано |
+| `#include"x.gs"` без пробела | unknown directive | после слова требуется пробел: [sme_preprocess.cpp:156](../src/sme_preprocess.cpp#L156) | не опробовано |
 | `'я'` | unterminated character | символ занимает два байта, сообщение сбивает с толку: [sme_lexer.cpp:501](../src/sme_lexer.cpp#L501) | уточнить сообщение, не опробовано |
 
 Исправлено:
@@ -320,7 +318,7 @@ x = "abc"; p = &x; y = x; y[[0]] = 'Z';   // x становился "Zbc"
 
 Сборка с тестами использует `DOWNLOAD_EXTRACT_TIMESTAMP`, а он появился в CMake 3.24. Это по документации CMake: запустить старую версию не удалось.
 
-**Где:** [CMakeLists.txt:1](../CMakeLists.txt#L1), [173](../CMakeLists.txt#L173), [README.md:18](../README.md#L18).
+**Где:** [CMakeLists.txt:1](../CMakeLists.txt#L1), [171](../CMakeLists.txt#L171), [README.md:18](../README.md#L18).
 
 ### 5.8. Скрипт для Xcode передаёт флаги, которые ни на что не влияют
 

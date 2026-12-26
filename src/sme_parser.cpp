@@ -45,7 +45,7 @@ public:
                 continue;
             }
             Report(error::Code::PARSE_EXPECTED_FUNCTION_OR_DECLARATION,
-                "expected a function or declaration" + In(Peek().line) + ", got " + Spell(Peek()), Peek().line);
+                "expected a function or declaration in " + _sources.Locate(Peek().line).source + ", got " + Spell(Peek()), Peek().line);
         }
         return {std::move(program), std::move(_error)};
     }
@@ -68,8 +68,10 @@ private:
     class Level {
     public:
         explicit Level(Parser& parser) : _parser(parser) {
-            ++_parser._depth;
-            _parser.CheckDepth(_parser._depth, _parser._tokens[_parser._pos].line);
+            if (++_parser._depth <= SME_MAX_NESTING_DEPTH) return;
+            const int line = _parser._tokens[_parser._pos].line;
+            _parser.Report(error::Code::PARSE_NESTING_TOO_DEEP, "nesting is too deep in " + _parser._sources.Locate(line).source +
+                ", the limit is " + std::to_string(SME_MAX_NESTING_DEPTH) + " levels", line);
         }
         ~Level() { --_parser._depth; }
         Level(const Level&) = delete;
@@ -78,15 +80,6 @@ private:
     private:
         Parser& _parser;
     };
-
-    void CheckDepth(int depth, int line) {
-        if (depth <= SME_MAX_NESTING_DEPTH) return;
-        Report(error::Code::PARSE_NESTING_TOO_DEEP, "nesting is too deep" + In(line) +
-            ", the limit is " + std::to_string(SME_MAX_NESTING_DEPTH) + " levels", line);
-    }
-
-    // « in main.gs» — файл, в котором стоит строка.
-    std::string In(int line) const { return " in " + _sources.Locate(line).source; }
 
     void Report(error::Code code, std::string message, int line) {
         if (_error) return;
@@ -136,7 +129,7 @@ private:
         }
         if (!Check(kind)) {
             Report(error::Code::PARSE_EXPECTED_TOKEN,
-                "expected " + std::string(what) + In(Peek().line) + ", got " + Spell(Peek()), Peek().line);
+                "expected " + std::string(what) + " in " + _sources.Locate(Peek().line).source + ", got " + Spell(Peek()), Peek().line);
             _missing.kind = kind;
             _missing.line = Peek().line;
             return _missing;
@@ -201,7 +194,7 @@ private:
             return;
         }
         Report(error::Code::PARSE_EXPECTED_END_OF_STATEMENT,
-            "expected end of statement" + In(Peek().line) + ", got " + Spell(Peek()), Peek().line);
+            "expected end of statement in " + _sources.Locate(Peek().line).source + ", got " + Spell(Peek()), Peek().line);
     }
 
     void RememberGlobal(Program& program, const std::string& global, GlobalKind kind) {
@@ -265,7 +258,7 @@ private:
             size_t before = _pos;
             body.push_back(ParseStmt());
             if (_pos == before) {
-                Report(error::Code::PARSE_NO_PROGRESS, "parser did not advance" + In(Peek().line), Peek().line);
+                Report(error::Code::PARSE_NO_PROGRESS, "parser did not advance in " + _sources.Locate(Peek().line).source, Peek().line);
                 if (!Check(Token::Kind::End)) ++_pos;
             }
         }
@@ -416,10 +409,6 @@ private:
             last == Token::Kind::KwElse || last == Token::Kind::End;
     }
 
-    static bool OpensBracket(Token::Kind kind) {
-        return kind == Token::Kind::LParen || kind == Token::Kind::LBracket || kind == Token::Kind::LChar;
-    }
-
     // Номер лексемы за парной скобкой. '[[' и ']]' считаются за две.
     size_t AfterBrackets(size_t i) const {
         int depth = 0;
@@ -444,8 +433,9 @@ private:
         while (_tokens[i].kind == Token::Kind::Star) ++i;
         if (_tokens[i].kind == Token::Kind::Identifier || _tokens[i].kind == Token::Kind::KwVar) ++i;
         while (true) {
-            if (OpensBracket(_tokens[i].kind)) i = AfterBrackets(i);
-            else if (_tokens[i].kind == Token::Kind::Dot && _tokens[i + 1].kind == Token::Kind::Identifier) i += 2;
+            const Token::Kind kind = _tokens[i].kind;
+            if (kind == Token::Kind::LParen || kind == Token::Kind::LBracket || kind == Token::Kind::LChar) i = AfterBrackets(i);
+            else if (kind == Token::Kind::Dot && _tokens[i + 1].kind == Token::Kind::Identifier) i += 2;
             else return i;
         }
     }
@@ -556,7 +546,7 @@ private:
         if (auto form = AsAssign(Peek().kind)) {
             if (!Assignable(*left)) {
                 Report(error::Code::PARSE_INVALID_ASSIGNMENT_TARGET,
-                    "invalid assignment target" + In(left->line), left->line);
+                    "invalid assignment target in " + _sources.Locate(left->line).source, left->line);
             }
             int line = Peek().line;
             ++_pos;
@@ -641,7 +631,11 @@ private:
             int line = Peek().line;
             ++_pos;
             SkipNewlines();
-            auto right = ParseRight(op->prec + 1);
+            std::unique_ptr<Expr> right;
+            {
+                const Level level(*this); // правый операнд на уровень глубже своего оператора: b == c в a && b == c
+                right = ParseBinary(op->prec + 1);
+            }
             auto expr = MakeExpr(Expr::Kind::Binary, line);
             expr->binary = op->op;
             Attach(*expr, std::move(left));
@@ -649,18 +643,6 @@ private:
             left = std::move(expr);
         }
         return left;
-    }
-
-    // Правый операнд, на уровень глубже своего оператора: b == c в a && b == c.
-    std::unique_ptr<Expr> ParseRight(int minPrec) {
-        const Level level(*this);
-        return ParseBinary(minPrec);
-    }
-
-    // Операнд префиксного оператора или каста, тоже на уровень глубже: !!x, (int)(int)x.
-    std::unique_ptr<Expr> ParseOperand() {
-        const Level level(*this);
-        return ParseUnary();
     }
 
     // Каст начинается со слова в скобках: (int)x, (str "%d")x. Выражение (str(x) == "1") начинается
@@ -677,6 +659,7 @@ private:
             next() != Token::Kind::LParen;
     }
 
+    // Каст без операнда: его, как и операнд любого префиксного оператора, разбирает ParseUnary.
     std::unique_ptr<Expr> ParseCast() {
         auto expr = MakeExpr(Expr::Kind::Cast, Peek().line);
         Consume(Token::Kind::LParen, "'('");
@@ -688,24 +671,15 @@ private:
             expr->format = _tokens[_pos++].text;
         }
         Consume(Token::Kind::RParen, "')'");
-        Attach(*expr, ParseOperand());
         return expr;
     }
 
     std::unique_ptr<Expr> ParseUnary() {
         if (_error) return MakeExpr(Expr::Kind::Null, Peek().line);
-        if (LookingAtCast()) return ParseCast();
         if (Match(Token::Kind::Question)) {
             const Token& name = Consume(Token::Kind::Identifier, "name");
             auto expr = MakeExpr(Expr::Kind::Query, name.line);
             expr->text = name.text;
-            return expr;
-        }
-        if (Match(Token::Kind::PlusPlus) || Match(Token::Kind::MinusMinus)) {
-            const Token& op = _tokens[_pos - 1];
-            auto expr = MakeExpr(op.kind == Token::Kind::PlusPlus ? Expr::Kind::PostInc : Expr::Kind::PostDec, op.line);
-            expr->prefix = true;
-            Attach(*expr, ParseOperand());
             return expr;
         }
         if (Check(Token::Kind::Minus) && _pos + 1 < _tokens.size() &&
@@ -716,37 +690,43 @@ private:
             expr->intValue = std::numeric_limits<int>::min();
             return expr;
         }
-        if (Match(Token::Kind::Bang) || Match(Token::Kind::KwNot) || Match(Token::Kind::Minus) || Match(Token::Kind::Tilde) ||
+
+        std::unique_ptr<Expr> expr;
+        if (LookingAtCast()) {
+            expr = ParseCast();
+        } else if (Match(Token::Kind::PlusPlus) || Match(Token::Kind::MinusMinus)) {
+            const Token& op = _tokens[_pos - 1];
+            expr = MakeExpr(op.kind == Token::Kind::PlusPlus ? Expr::Kind::PostInc : Expr::Kind::PostDec, op.line);
+            expr->prefix = true;
+        } else if (Match(Token::Kind::Bang) || Match(Token::Kind::KwNot) || Match(Token::Kind::Minus) || Match(Token::Kind::Tilde) ||
             Match(Token::Kind::Amp) || Match(Token::Kind::Star)) {
             const Token& op = _tokens[_pos - 1];
-            if (op.kind == Token::Kind::Star) {
-                auto inner = ParseOperand();
-                // *n++ — это (*n)++, меняется значение по ссылке, а не «указатель».
-                // Запись «сдвинуть указатель» этим синтаксисом сделать нельзя.
-                if (inner->kind == Expr::Kind::PostInc || inner->kind == Expr::Kind::PostDec) {
-                    auto deref = MakeExpr(Expr::Kind::Deref, op.line);
-                    Attach(*deref, std::move(inner->kids[0]));
-                    inner->kids.clear();
-                    Attach(*inner, std::move(deref));
-                    return inner;
-                }
-                auto expr = MakeExpr(Expr::Kind::Deref, op.line);
-                Attach(*expr, std::move(inner));
-                return expr;
-            }
-            if (op.kind == Token::Kind::Amp) {
-                auto expr = MakeExpr(Expr::Kind::Addr, op.line);
-                Attach(*expr, ParseOperand());
-                return expr;
-            }
-            auto expr = MakeExpr(Expr::Kind::Unary, op.line);
-            if (op.kind == Token::Kind::Minus) expr->unary = UnaryOp::Neg;
+            expr = MakeExpr(Expr::Kind::Unary, op.line);
+            if (op.kind == Token::Kind::Star) expr->kind = Expr::Kind::Deref;
+            else if (op.kind == Token::Kind::Amp) expr->kind = Expr::Kind::Addr;
+            else if (op.kind == Token::Kind::Minus) expr->unary = UnaryOp::Neg;
             else if (op.kind == Token::Kind::Tilde) expr->unary = UnaryOp::BitNot;
             else expr->unary = UnaryOp::Not;
-            Attach(*expr, ParseOperand());
-            return expr;
+        } else {
+            return ParsePostfix();
         }
-        return ParsePostfix();
+
+        std::unique_ptr<Expr> operand;
+        {
+            const Level level(*this); // операнд на уровень глубже своего оператора: !!x, (int)(int)x
+            operand = ParseUnary();
+        }
+        // *n++ — это (*n)++, меняется значение по ссылке, а не «указатель».
+        // Запись «сдвинуть указатель» этим синтаксисом сделать нельзя.
+        if (expr->kind == Expr::Kind::Deref &&
+            (operand->kind == Expr::Kind::PostInc || operand->kind == Expr::Kind::PostDec)) {
+            Attach(*expr, std::move(operand->kids[0]));
+            operand->kids.clear();
+            Attach(*operand, std::move(expr));
+            return operand;
+        }
+        Attach(*expr, std::move(operand));
+        return expr;
     }
 
     std::unique_ptr<Expr> ParsePostfix() {
@@ -811,7 +791,7 @@ private:
         if (Match(Token::Kind::Int)) {
             if (token.text == "2147483648") {
                 Report(error::Code::PARSE_INTEGER_OUT_OF_RANGE,
-                    "integer literal out of range" + In(token.line), token.line);
+                    "integer literal out of range in " + _sources.Locate(token.line).source, token.line);
             }
             auto expr = MakeExpr(Expr::Kind::Int, token.line);
             expr->intValue = token.intValue;
@@ -941,7 +921,7 @@ private:
     std::unique_ptr<Expr> MissingExpr() {
         const int line = Peek().line;
         Report(error::Code::PARSE_EXPECTED_EXPRESSION,
-            "expected expression" + In(line) + ", got " + Spell(Peek()), line);
+            "expected expression in " + _sources.Locate(line).source + ", got " + Spell(Peek()), line);
         if (!Check(Token::Kind::End) && !Check(Token::Kind::Newline) && !Check(Token::Kind::RBrace)) {
             ++_pos;
         }
@@ -959,7 +939,10 @@ private:
     // следующий оператор становится корнем. Компилятор спускается на всю высоту, поэтому предел тот же.
     void Attach(Expr& parent, std::unique_ptr<Expr> kid) {
         parent.depth = std::max(parent.depth, kid->depth + 1);
-        CheckDepth(_depth + parent.depth, parent.line);
+        if (_depth + parent.depth > SME_MAX_NESTING_DEPTH) {
+            Report(error::Code::PARSE_NESTING_TOO_DEEP, "nesting is too deep in " + _sources.Locate(parent.line).source +
+                ", the limit is " + std::to_string(SME_MAX_NESTING_DEPTH) + " levels", parent.line);
+        }
         parent.kids.push_back(std::move(kid));
     }
 

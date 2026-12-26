@@ -87,12 +87,6 @@ void State::RecordRuntimeError(const error::Error& error) {
 }
 
 
-bool State::OutOfSteps() {
-    RecordRuntimeError(error::Code::VM_TOO_MANY_STEPS,
-        "script runs too long, the limit is " + std::to_string(maxSteps) + " steps");
-    return false;
-}
-
 // Ссылка истинна сама по себе, независимо от значения, на которое указывает.
 bool State::Truthy(const Value& value) const {
     if (const auto* integer = std::get_if<int>(&value)) return *integer != 0;

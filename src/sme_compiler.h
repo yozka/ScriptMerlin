@@ -18,6 +18,7 @@ struct CompileEnv {
     std::unordered_map<std::string, uint16_t> natives;
     std::unordered_map<std::string, uint16_t> globals;
     std::unordered_map<std::string, Value> constants;
+    log::ILogging::Ptr log; // для предупреждений; пуст, если приложение не задало логгер
 };
 
 // Два прохода на функцию: сначала собрать локалы (включая неявные из присваиваний),

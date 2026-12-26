@@ -2235,6 +2235,88 @@ TEST(Stop, ErrorDuringPauseBelongsToItsOwnCall)
     ASSERT_FALSE(resumed.error);
     EXPECT_EQ(resumed.ToInteger(), 5);
     EXPECT_FALSE(engine.IsStopped());
+
+    // И когда Resume идёт сразу за ошибкой.
+    for (int i = 0; i < 3; ++i) {
+        ASSERT_FALSE(engine.Call("paused").error);
+        const auto failed = i == 0 ? engine.Call("bad") : i == 1 ? engine.Call("missing") : engine.CallIndex(100, {});
+        ASSERT_TRUE(failed.error) << i;
+        const auto next = engine.Resume();
+        ASSERT_FALSE(next.error) << i << ": " << next.error->Message();
+        EXPECT_EQ(next.ToInteger(), 5);
+    }
+}
+
+// Нативная функция не проверила ошибку вложенного вызова, но скрипт всё равно останавливается.
+TEST(Engine, MissingFunctionInNestedCallStopsScript)
+{
+    sme::Engine engine;
+    engine.RegisterFn("byName", [](sme::Engine& self, sme::Arguments) { (void)self.Call("missing"); return sme::Value::Integer(1); });
+    engine.RegisterFn("byIndex", [](sme::Engine& self, sme::Arguments) { (void)self.CallIndex(100, {}); return sme::Value::Integer(1); });
+    ASSERT_FALSE(engine.LoadSource("func name() { return byName(); }\nfunc index() { return byIndex(); }"));
+    const auto byName = engine.Call("name");
+    ASSERT_TRUE(byName.error);
+    EXPECT_EQ(byName.error->Code(), sme::error::Code::ENGINE_UNKNOWN_FUNCTION);
+    const auto byIndex = engine.Call("index");
+    ASSERT_TRUE(byIndex.error);
+    EXPECT_EQ(byIndex.error->Code(), sme::error::Code::ENGINE_FUNCTION_INDEX_OUT_OF_RANGE);
+}
+
+// Вызов неизвестной функции даёт 0 и ошибкой не считается. Опечатку в имени видно по логу.
+TEST(Engine, UnknownFunctionCallIsLogged)
+{
+    struct Logger : sme::log::ILogging {
+        std::vector<std::pair<sme::log::Level, std::string>> messages;
+        sme::Engine* strict = nullptr; // в этом движке предупреждение останавливает скрипт
+        void Message(sme::log::Level level, const std::string& text) override {
+            messages.emplace_back(level, text);
+            if (strict) strict->RuntimeError(sme::error::Code::ENGINE_UNKNOWN_FUNCTION, text);
+        }
+    };
+    const auto logger = std::make_shared<Logger>();
+    sme::Engine engine;
+    engine.SetLog(logger);
+    engine.SetFileSystem(std::make_shared<MemoryFileSystem>(std::unordered_map<std::string, std::string>{
+        {"main.gs", "#include \"inc.gs\"\nfunc main() { g = 5; return greet(); }\nfunc known() { return late() + int(\"42\"); }"},
+        {"inc.gs", "int g;\nfunc greet() {\n  g = prnitln(\"hello\");\n  return g + 7;\n}\n"}}));
+    ASSERT_FALSE(engine.Load("main.gs"));
+    EXPECT_EQ(callValue(engine, "main").ToInteger(), 7);
+    ASSERT_EQ(logger->messages.size(), 1u);
+    EXPECT_EQ(logger->messages[0].first, sme::log::Level::Warning);
+    EXPECT_EQ(logger->messages[0].second, "inc.gs:3: unknown function 'prnitln', the result is 0");
+
+    // Функция, которую зарегистрировали после загрузки, известна.
+    engine.RegisterFn("late", [](sme::Engine&, sme::Arguments) { return sme::Value::Integer(1); });
+    EXPECT_EQ(callValue(engine, "known").ToInteger(), 43);
+    EXPECT_EQ(logger->messages.size(), 1u);
+
+    logger->strict = &engine;
+    const auto stopped = engine.Call("main");
+    ASSERT_TRUE(stopped.error);
+    EXPECT_EQ(place(stopped.error), "inc.gs:3");
+    EXPECT_EQ(globalInt(engine, "g"), 5);
+}
+
+// Чтение переменной, которой нигде нет, даёт null. Предупреждение одно на место в коде, при загрузке.
+TEST(Engine, UnknownVariableIsLoggedOnLoad)
+{
+    struct Logger : sme::log::ILogging {
+        std::vector<std::pair<sme::log::Level, std::string>> messages;
+        void Message(sme::log::Level level, const std::string& text) override { messages.emplace_back(level, text); }
+    };
+    const auto logger = std::make_shared<Logger>();
+    sme::Engine engine;
+    engine.SetLog(logger);
+    engine.SetConstant("SPEED", sme::Value::Integer(2));
+    engine.SetFileSystem(std::make_shared<MemoryFileSystem>(std::unordered_map<std::string, std::string>{
+        {"main.gs", "#include \"inc.gs\"\nfunc main() { for i = 1 .. 3 { r = list(i); } return r; }"},
+        {"inc.gs", "#def LIMIT 5\nint g;\nfunc list(count) {\n  if (?typo) return 0;\n  sum = count + LIMIT + SPEED + g;\n  return [sum, coutn];\n}\n"}}));
+    ASSERT_FALSE(engine.Load("main.gs"));
+    ASSERT_EQ(logger->messages.size(), 1u);
+    EXPECT_EQ(logger->messages[0].first, sme::log::Level::Warning);
+    EXPECT_EQ(logger->messages[0].second, "inc.gs:6: unknown variable 'coutn', its value is null");
+    EXPECT_EQ(callValue(engine, "main").CastString(), "[10, null]");
+    EXPECT_EQ(logger->messages.size(), 1u);
 }
 
 TEST(Stop, PausedCallsResumeFromTheLast)
@@ -2489,6 +2571,7 @@ TEST(Parser, StatementAfterConditionInParens)
     EXPECT_EQ(evaluate("x = 5; p = &x; if (1) *p++; return x;"), "6");
     EXPECT_EQ(evaluate("x = 5; p = [&x]; k = [0]; if (1) *p[k[0]] = 7; return x;"), "7");
     EXPECT_EQ(evaluate("t = [0]; if (1) (t)[0] = 5; return t;"), "[5]");
+    EXPECT_EQ(evaluate("s = \"ab\"; if (1) (s)[[0]] = 'X'; return s;"), "Xb");
     EXPECT_EQ(evaluate("t = [[1]]; p = &t; if (1) ++t[0][0]; if (1) { if (2) ++(*p)[0][0] } return t;"), "[[3]]");
     EXPECT_EQ(sourceText("int g;\nfunc main() { if (1) ++*var(0); a = 1\n*var(0) += 5; return [a, g]; }"), "[1, 6]");
     EXPECT_EQ(evaluate("i = 0; while (i < 3) ++i; return i;"), "3");
@@ -2510,6 +2593,14 @@ TEST(Parser, ConditionContinuesAfterParens)
     EXPECT_EQ(evaluate("n = 3; c = 0; while (n)-- c += 1; return [n, c];"), "[-1, 3]");
     EXPECT_EQ(evaluate("n = 3; c = 0; while (n)--\nc += 1;\nreturn [n, c];"), "[-1, 3]");
     EXPECT_EQ(sourceText("func twice(x) { return x * 2; }\nfunc main() { if (twice)(4) == 8 { return 1; } return 0; }"), "1");
+}
+
+// *p++ меняет значение по ссылке, у остальных префиксных операторов x++ — обычный операнд.
+TEST(Parser, PrefixOperators)
+{
+    EXPECT_EQ(evaluate("x = 5; y = ++x; z = --x; return [x, y, z];"), "[5, 6, 5]");
+    EXPECT_EQ(evaluate("x = 5; y = -x++; z = (int)x++; return [x, y, z, !x--, ~x];"), "[7, -5, 6, 0, -7]");
+    EXPECT_EQ(evaluate("x = 5; p = &x; y = *p++; return [x, y];"), "[6, 5]");
 }
 
 TEST(Parser, DereferenceOnNewLineIsStatement)
@@ -2701,6 +2792,9 @@ TEST(Preprocessor, DirectivesDoNotShiftLineNumbers)
 TEST(Preprocessor, DirectivesAllowTabsAndWindowsLineEnds)
 {
     EXPECT_EQ(sourceText("\t#def A\t5\t\r\n#ifdef\tA\r\n \t#def B 2 \r\n#ifndef\tA\t\r\n#def B 3\r\nfunc main() { return A + B; }\r\n"), "7");
+    const auto glued = runSource("#defined A 5\nfunc main() { return A; }"); // это не #def
+    ASSERT_TRUE(glued.error);
+    EXPECT_EQ(glued.error->Code(), sme::error::Code::PREPROCESSING_UNKNOWN_DIRECTIVE);
 }
 
 TEST(Preprocessor, ByteOrderMarkBeforeDirective)
@@ -3093,6 +3187,9 @@ TEST(Limits, NestingBeyondLimitIsLoadError)
     const size_t part = SME_MAX_NESTING_DEPTH * 3 / 4;
     expectError("y = " + repeat("(", part) + "1" + repeat(" + 1", part) + repeat(")", part) + ";",
         sme::error::Code::PARSE_NESTING_TOO_DEEP);
+    // Здесь на каждую скобку приходится ещё по уровню на правый операнд || и &&.
+    const size_t third = SME_MAX_NESTING_DEPTH / 3 + 1;
+    expectError("y = " + repeat("1 || 2 && (", third) + "1" + repeat(")", third) + ";", sme::error::Code::PARSE_NESTING_TOO_DEEP);
 }
 
 TEST(Limits, NestingWithinLimitWorks)

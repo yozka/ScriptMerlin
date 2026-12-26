@@ -132,21 +132,16 @@ private:
         }
     }
 
-    // Следующая ветка цепочки else if. nullptr — цепочка кончилась. Предел вложенности таких цепочек
-    // не касается, они бывают длинными, поэтому проходятся в цикле, а не рекурсией.
-    static const Stmt* ElseIf(const Stmt& stmt) {
-        const bool chained = stmt.elseBody.size() == 1 && stmt.elseBody[0]->kind == Stmt::Kind::If;
-        return chained ? stmt.elseBody[0].get() : nullptr;
-    }
-
     // Объявляет все локалы оператора вместе с вложенными. Собственно сбор — в CollectBranch.
+    // Предел вложенности не касается цепочек else if, они бывают длинными. Поэтому здесь и в CompileIf
+    // они проходятся в цикле, а не рекурсией.
     void Collect(const Stmt& first) {
         const Stmt* stmt = &first;
-        while (const Stmt* next = ElseIf(*stmt)) {
-            CollectBranch(*stmt);
-            stmt = next;
-        }
         CollectBranch(*stmt);
+        while (stmt->elseBody.size() == 1 && stmt->elseBody[0]->kind == Stmt::Kind::If) {
+            stmt = stmt->elseBody[0].get();
+            CollectBranch(*stmt);
+        }
         for (const auto& child : stmt->elseBody) Collect(*child);
     }
 
@@ -347,24 +342,19 @@ private:
                 "function '" + expr.text + "' must be called", expr.line);
             return 0;
         }
+        // Имени нигде нет. Это не ошибка, поэтому опечатку видно только по предупреждению в логе.
+        if (_env.log) {
+            const error::Location place = _sources.Locate(expr.line);
+            _env.log->Message(log::Level::Warning, place.source + ":" + std::to_string(place.line) +
+                ": unknown variable '" + expr.text + "', its value is null");
+        }
         uint16_t dest = AllocTemp();
         Emit(Op::LoadConst, dest, AddConst(std::monostate{}), 0, 0, 0, expr.line);
         return dest;
     }
 
-    bool IsLocal(const std::string& name, uint16_t reg) const {
-        const auto it = _locals.find(name);
-        return it != _locals.end() && it->second == reg;
-    }
-
-    // Изменит ли выражение локал: записью в него самого или через ссылку на него. Ссылку &x
-    // мог взять любой код функции, поэтому при взятом адресе подозрителен каждый вызов хоста и скрипта.
-    bool MayChange(const Expr& expr, uint16_t local) const {
-        const bool addressed = std::any_of(_addressed.begin(), _addressed.end(),
-            [&](const std::string& name) { return IsLocal(name, local); });
-        return MayChange(expr, local, addressed);
-    }
-
+    // Изменит ли выражение локал: записью в него самого или через ссылку на него.
+    // addressed — у локала взят адрес, тогда подозрителен каждый вызов хоста и скрипта.
     bool MayChange(const Expr& expr, uint16_t local, bool addressed) const {
         switch (expr.kind) {
         case Expr::Kind::Assign:
@@ -373,7 +363,11 @@ private:
         case Expr::Kind::PostDec: {
             const Expr* target = expr.kids[0].get();
             if (target->kind == Expr::Kind::CharIndex) target = target->kids[0].get(); // s[[i]] = c меняет s
-            if (target->kind == Expr::Kind::Name ? IsLocal(target->text, local) : addressed) return true;
+            if (target->kind != Expr::Kind::Name) {
+                if (addressed) return true;
+            } else if (const auto it = _locals.find(target->text); it != _locals.end() && it->second == local) {
+                return true;
+            }
             break;
         }
         case Expr::Kind::Call:
@@ -391,7 +385,13 @@ private:
     // Локал читается прямо из своего регистра. Если следующий операнд может его изменить,
     // значение надо скопировать сейчас, иначе в i + i++ слева окажется уже новое i.
     uint16_t Keep(uint16_t reg, const Expr& next, int line) {
-        if (reg >= _locals.size() || !MayChange(next, reg)) return reg;
+        if (reg >= _locals.size()) return reg;
+        // Ссылку &x мог взять любой код функции, не только этот оператор.
+        const bool addressed = std::any_of(_addressed.begin(), _addressed.end(), [&](const std::string& name) {
+            const auto it = _locals.find(name);
+            return it != _locals.end() && it->second == reg;
+        });
+        if (!MayChange(next, reg, addressed)) return reg;
         const uint16_t copy = AllocTemp();
         Emit(Op::Copy, copy, reg, 0, 0, 0, line);
         return copy;
@@ -970,13 +970,16 @@ private:
 
     void CompileIf(const Stmt& first) {
         std::vector<uint16_t> jumpsToEnd; // из каждой ветки в конец всей цепочки
-        for (const Stmt* stmt = &first; stmt; stmt = ElseIf(*stmt)) {
+        const Stmt* stmt = &first;
+        while (true) {
             const uint16_t jumpFalse = CompileConditionJumpFalse(*stmt->expr, stmt->line);
             CompileBody(stmt->body);
             if (stmt->hasElse) jumpsToEnd.push_back(Emit(Op::Jump, 0, 0, 0, 0, 0, stmt->line));
             PatchConditionJump(jumpFalse, Here());
-            if (!ElseIf(*stmt)) CompileBody(stmt->elseBody);
+            if (stmt->elseBody.size() != 1 || stmt->elseBody[0]->kind != Stmt::Kind::If) break;
+            stmt = stmt->elseBody[0].get();
         }
+        CompileBody(stmt->elseBody);
         for (uint16_t jump : jumpsToEnd) _code[jump].a = Here();
     }
 

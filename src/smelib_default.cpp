@@ -1,6 +1,5 @@
 #include "sme/smelib_default.h"
 
-#include "sme_limits.h"
 #include "sme/sme_error.h"
 #include "sme/sme_logging.h"
 #include "sme/sme_value.h"
@@ -42,11 +41,20 @@ void sme::library::InstallDefault(Engine& engine)
 				engine.RuntimeError(error::Code::FUNCTION_ARGUMENTS, "str size is negative");
 				return Value::Null();
 			}
-			if (!StringFits(engine, static_cast<size_t>(*count))) return Value::Null();
+			if (static_cast<size_t>(*count) > SME_MAX_STRING_SIZE) {
+				engine.RuntimeError(error::Code::VM_STRING_TOO_LONG,
+					"string is too long, the limit is " + std::to_string(SME_MAX_STRING_SIZE) + " bytes");
+				return Value::Null();
+			}
 			return Value::String(std::string(static_cast<size_t>(*count), '\0'));
 		}
 		std::string text = args[0].CastString();
-		return StringFits(engine, text.size()) ? Value::String(std::move(text)) : Value::Null();
+		if (text.size() > SME_MAX_STRING_SIZE) {
+			engine.RuntimeError(error::Code::VM_STRING_TOO_LONG,
+				"string is too long, the limit is " + std::to_string(SME_MAX_STRING_SIZE) + " bytes");
+			return Value::Null();
+		}
+		return Value::String(std::move(text));
 	});
 	
 	
@@ -61,7 +69,11 @@ void sme::library::InstallDefault(Engine& engine)
 			return Value::Null();
 		}
 		const auto size = static_cast<size_t>(std::get<int>(args[0]));
-		if (!TableFits(engine, size)) return Value::Null();
+		if (size > SME_MAX_TABLE_SIZE) {
+			engine.RuntimeError(error::Code::VM_TABLE_TOO_LARGE,
+				"table is too large, the limit is " + std::to_string(SME_MAX_TABLE_SIZE) + " elements");
+			return Value::Null();
+		}
 		return Value::Table(std::vector<Value>(size, Value::Null()));
 	});
 	
@@ -171,7 +183,11 @@ void sme::library::InstallDefault(Engine& engine)
 		while (!delimiter.empty()) {
 			const size_t end = text.find(delimiter, begin);
 			if (end == std::string::npos) break;
-			if (!TableFits(engine, parts.size() + 2)) return Value::Null(); // эта часть и хвост после неё
+			if (parts.size() + 2 > SME_MAX_TABLE_SIZE) { // эта часть и хвост после неё
+				engine.RuntimeError(error::Code::VM_TABLE_TOO_LARGE,
+					"table is too large, the limit is " + std::to_string(SME_MAX_TABLE_SIZE) + " elements");
+				return Value::Null();
+			}
 			parts.push_back(Value::String(text.substr(begin, end - begin)));
 			begin = end + delimiter.size();
 		}

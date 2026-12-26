@@ -1,7 +1,6 @@
 #include "sme_machine.h"
 
 #include "sme_assert.h"
-#include "sme_limits.h"
 #include "sme/sme_error.h"
 
 // Интерпретатор. execute крутит верхний кадр верхнего RunState, пока
@@ -247,7 +246,12 @@ Value Machine::Binary(Op op, const Value& lhs, const Value& rhs) {
     if (op == Op::Add && lhs.IsTable() && rhs.IsTable()) {
         const TableHandle& left = std::get<TableHandle>(lhs);
         const TableHandle& right = std::get<TableHandle>(rhs);
-        if (!TableFits(_engine, left->size() + right->size())) return Value::Null();
+        // До выделения памяти: исключений в движке нет, и её нехватка уронила бы приложение.
+        if (left->size() + right->size() > SME_MAX_TABLE_SIZE) {
+            _state.RecordRuntimeError(error::Code::VM_TABLE_TOO_LARGE,
+                "table is too large, the limit is " + std::to_string(SME_MAX_TABLE_SIZE) + " elements");
+            return Value::Null();
+        }
         auto joined = std::make_shared<Table>(*left);
         joined->insert(joined->end(), right->begin(), right->end());
         return Value(std::in_place_type<TableHandle>, std::move(joined));
@@ -260,7 +264,11 @@ Value Machine::Binary(Op op, const Value& lhs, const Value& rhs) {
             std::string rightStorage;
             const std::string& left = leftText ? *leftText : (leftStorage = lhs.CastString());
             const std::string& right = rightText ? *rightText : (rightStorage = rhs.CastString());
-            if (!StringFits(_engine, left.size() + right.size())) return Value::Null();
+            if (left.size() + right.size() > SME_MAX_STRING_SIZE) {
+                _state.RecordRuntimeError(error::Code::VM_STRING_TOO_LONG,
+                    "string is too long, the limit is " + std::to_string(SME_MAX_STRING_SIZE) + " bytes");
+                return Value::Null();
+            }
             std::string result;
             result.reserve(left.size() + right.size());
             result.append(left);
@@ -424,11 +432,16 @@ error::Result<Value> Machine::Run(size_t function, Arguments args) {
     for (size_t i = 0; i < supplied; ++i) {
         frame.regs[i] = args[i];
     }
-    const bool nested = _state.Running();
+    const bool nested = !_state.runStack.empty() && !_state.runStack.back().paused;
     if (!nested) {
-        _state.ResetSteps();
-    } else if (!_state.TakeStep()) { // запас общий с внешним вызовом, иначе рекурсия через call() обошла бы предел
-        return {Value::Null(), _state.GetRuntimeError()};
+        _state.stepsLeft = _state.maxSteps;
+    } else {
+        // Запас шагов общий с внешним вызовом, иначе рекурсия через call() обошла бы предел.
+        if (_state.stepsLeft == 0) {
+            return {Value::Null(), _state.MakeRuntimeError(error::Code::VM_TOO_MANY_STEPS,
+                "script runs too long, the limit is " + std::to_string(_state.maxSteps) + " steps")};
+        }
+        --_state.stepsLeft;
     }
     RunState fresh;
     fresh.frames.push_back(std::move(frame));
@@ -478,7 +491,7 @@ error::Result<Value> Machine::Resume() {
         void Keep() { active = false; }
     } guard{_state};
     _state.runStack.back().paused = false;
-    _state.ResetSteps();
+    _state.stepsLeft = _state.maxSteps;
     auto result = Execute();
     if (result.error) {
         return {Value::Null(), std::move(result.error)};
@@ -497,13 +510,6 @@ void promoteString(Value& value) {
     if (auto* text = std::get_if<std::string>(&value)) {
         value = std::make_shared<std::string>(std::move(*text));
     }
-}
-
-// Значение для другой переменной. После &x строка x лежит в разделяемом буфере. Скопировать
-// указатель на него — значит сделать из двух переменных одну: y[[0]] = 'Z' изменил бы и x.
-Value detached(const Value& value) {
-    if (const auto* text = std::get_if<SharedString>(&value); text && *text) return Value::String(**text);
-    return value;
 }
 
 std::string* mutableStringData(Value& value) {
@@ -647,7 +653,12 @@ Value Machine::Cast(uint16_t kind, const Value& value, std::string format) {
         if (text) return Value::String(*text);
         if (!integer && !real && !value.IsNull()) {
             std::string content = value.CastString();
-            return StringFits(_engine, content.size()) ? Value::String(std::move(content)) : Value::Null();
+            if (content.size() > SME_MAX_STRING_SIZE) {
+                _state.RecordRuntimeError(error::Code::VM_STRING_TOO_LONG,
+                    "string is too long, the limit is " + std::to_string(SME_MAX_STRING_SIZE) + " bytes");
+                return Value::Null();
+            }
+            return Value::String(std::move(content));
         }
         if (format.empty()) format = real ? "%f" : "%i";
         const CastFormat expected = checkFormat(format, false);
@@ -717,7 +728,10 @@ error::Result<Value> Machine::CallTableMethod(const TableHandle& table, std::str
         if (createsCycle(incoming, table)) {
             return fail(error::Code::VM_CYCLIC_TABLE_OWNERSHIP, "cyclic table ownership is not supported");
         }
-        if (!TableFits(_engine, table->size() + 1)) return {Value::Null(), _state.GetRuntimeError()};
+        if (table->size() + 1 > SME_MAX_TABLE_SIZE) {
+            return fail(error::Code::VM_TABLE_TOO_LARGE,
+                "table is too large, the limit is " + std::to_string(SME_MAX_TABLE_SIZE) + " elements");
+        }
         table->push_back(std::move(incoming));
         return error::Result<Value>{Value::Integer(static_cast<int>(table->size()))};
     }
@@ -790,11 +804,15 @@ error::Result<std::optional<Value>> Machine::Execute() {
             // null не затирает регистр. Так a = maybe(0) оставляет прежнее a,
             // если maybe вернул null. Целое число здесь, в Copy и в StoreGlobal пишется сразу:
             // оно не бывает ни null, ни разделяемой строкой, временная копия ему не нужна.
+            // После &x строка x лежит в разделяемом буфере. Копируется сама строка, а не указатель
+            // на буфер, иначе две переменные стали бы одной: y[[0]] = 'Z' изменил бы и x.
             const Value& source = fastReg(frame, ins.b);
             if (const auto* number = std::get_if<int>(&source)) {
                 frame.regs[ins.a] = Value::Integer(*number);
+            } else if (const auto* text = std::get_if<SharedString>(&source); text && *text) {
+                frame.regs[ins.a] = Value::String(**text);
             } else if (!source.IsNull()) {
-                write(ins.a, detached(source));
+                frame.regs[ins.a] = source;
             }
             bump();
             break;
@@ -803,8 +821,10 @@ error::Result<std::optional<Value>> Machine::Execute() {
             const Value& source = fastReg(frame, ins.b);
             if (const auto* number = std::get_if<int>(&source)) {
                 frame.regs[ins.a] = Value::Integer(*number);
+            } else if (const auto* text = std::get_if<SharedString>(&source); text && *text) {
+                frame.regs[ins.a] = Value::String(**text);
             } else {
-                write(ins.a, detached(source));
+                frame.regs[ins.a] = source;
             }
             bump();
             break;
@@ -819,8 +839,10 @@ error::Result<std::optional<Value>> Machine::Execute() {
             const Value& source = fastReg(frame, ins.b);
             if (const auto* number = std::get_if<int>(&source)) {
                 _state.globals[ins.a].value = Value::Integer(*number);
+            } else if (const auto* text = std::get_if<SharedString>(&source); text && *text) {
+                _state.globals[ins.a].value = Value::String(**text);
             } else if (!source.IsNull()) {
-                _state.globals[ins.a].value = detached(source);
+                _state.globals[ins.a].value = source;
             }
             bump();
             break;
@@ -872,7 +894,11 @@ error::Result<std::optional<Value>> Machine::Execute() {
             frame.ip = ins.a;
             break;
         case Op::JumpBack:
-            if (!_state.TakeStep()) return pendingError();
+            if (_state.stepsLeft == 0) {
+                return failure(error::Code::VM_TOO_MANY_STEPS,
+                    "script runs too long, the limit is " + std::to_string(_state.maxSteps) + " steps");
+            }
+            --_state.stepsLeft;
             frame.ip = ins.a;
             break;
         case Op::JumpIfFalse:
@@ -880,7 +906,11 @@ error::Result<std::optional<Value>> Machine::Execute() {
             else frame.ip = ins.b;
             break;
         case Op::JumpIfTrue:
-            if (!_state.TakeStep()) return pendingError();
+            if (_state.stepsLeft == 0) {
+                return failure(error::Code::VM_TOO_MANY_STEPS,
+                    "script runs too long, the limit is " + std::to_string(_state.maxSteps) + " steps");
+            }
+            --_state.stepsLeft;
             if (_state.Truthy(fastReg(frame, ins.a))) frame.ip = ins.b;
             else bump();
             break;
@@ -987,7 +1017,11 @@ error::Result<std::optional<Value>> Machine::Execute() {
             break;
         }
         case Op::IncJumpLe: {
-            if (!_state.TakeStep()) return pendingError();
+            if (_state.stepsLeft == 0) {
+                return failure(error::Code::VM_TOO_MANY_STEPS,
+                    "script runs too long, the limit is " + std::to_string(_state.maxSteps) + " steps");
+            }
+            --_state.stepsLeft;
             const Value& limit = fastReg(frame, ins.b);
             Value& counter = frame.regs[ins.a];
             if (const auto* left = std::get_if<int>(&counter); left) {
@@ -1037,7 +1071,11 @@ error::Result<std::optional<Value>> Machine::Execute() {
                 break;
             }
             if (ins.b >= _state.functions.size()) return failure(error::Code::VM_INTERNAL_FUNCTION_FAULT, "internal function fault");
-            if (!_state.TakeStep()) return pendingError();
+            if (_state.stepsLeft == 0) {
+                return failure(error::Code::VM_TOO_MANY_STEPS,
+                    "script runs too long, the limit is " + std::to_string(_state.maxSteps) + " steps");
+            }
+            --_state.stepsLeft;
             const Chunk& callee = _state.functions[ins.b];
             Frame next;
             next.function = ins.b;
@@ -1104,7 +1142,8 @@ error::Result<std::optional<Value>> Machine::Execute() {
         }
         case Op::SetIndex: {
             Value index = fastReg(frame, ins.b);
-            Value value = detached(fastReg(frame, ins.c));
+            Value value = fastReg(frame, ins.c);
+            if (const auto* text = std::get_if<SharedString>(&value); text && *text) value = Value::String(**text);
             Value object = fastReg(frame, ins.a);
             const auto* slot = std::get_if<int>(&index);
             if (!slot || *slot < 0) return failure(error::Code::VM_INDEX_MUST_BE_NON_NEGATIVE_INT, "index must be a non-negative int");
@@ -1145,7 +1184,8 @@ error::Result<std::optional<Value>> Machine::Execute() {
                 break;
             }
             if (ins.op == Op::SetProp) {
-                Value incoming = detached(fastReg(frame, ins.c));
+                Value incoming = fastReg(frame, ins.c);
+                if (const auto* text = std::get_if<SharedString>(&incoming); text && *text) incoming = Value::String(**text);
                 bump();
                 target->SetProperty(_engine, name, incoming);
                 if (_state.hasRuntimeError) {
@@ -1214,7 +1254,8 @@ error::Result<std::optional<Value>> Machine::Execute() {
         }
         case Op::StoreRef: {
             Value ref = fastReg(frame, ins.a);
-            Value incoming = detached(fastReg(frame, ins.b));
+            Value incoming = fastReg(frame, ins.b);
+            if (const auto* text = std::get_if<SharedString>(&incoming); text && *text) incoming = Value::String(**text);
             if (!incoming.IsNull()) {
                 if (ref.IsReference()) {
                     const auto* target = std::get_if<IndexedReference>(&ref);
@@ -1309,7 +1350,8 @@ error::Result<std::optional<Value>> Machine::Execute() {
         }
         case Op::CallName: {
             // Имя ищется линейно: сначала скриптовые функции, потом нативы.
-            // Нет ни там, ни там — в регистр пишется int 0, не null и не ошибка.
+            // Нет ни там, ни там — в регистр пишется int 0, не null и не ошибка. Опечатку в имени
+            // видно только по предупреждению в логе.
             const std::string_view name = _state.ConstantString(chunk, ins.b);
             if (_state.hasRuntimeError) return pendingError();
             if (ins.d > 0 && static_cast<size_t>(ins.c) + ins.d > frame.regs.size()) {
@@ -1321,7 +1363,11 @@ error::Result<std::optional<Value>> Machine::Execute() {
                 return item.name == name;
             });
             if (function != _state.functions.end()) {
-                if (!_state.TakeStep()) return pendingError();
+                if (_state.stepsLeft == 0) {
+                    return failure(error::Code::VM_TOO_MANY_STEPS,
+                        "script runs too long, the limit is " + std::to_string(_state.maxSteps) + " steps");
+                }
+                --_state.stepsLeft;
                 const auto index = static_cast<size_t>(std::distance(_state.functions.begin(), function));
                 Frame next;
                 next.function = index;
@@ -1351,6 +1397,12 @@ error::Result<std::optional<Value>> Machine::Execute() {
                 break;
             }
             write(ins.a, Value::Integer(0));
+            if (_state.log) {
+                const error::Location place = _state.sources.Locate(ins.line);
+                _state.log->Message(log::Level::Warning, place.source + ":" + std::to_string(place.line) +
+                    ": unknown function '" + std::string(name) + "', the result is 0");
+                if (_state.hasRuntimeError) return pendingError(); // логгер приложения мог счесть это ошибкой
+            }
             break;
         }
         default:

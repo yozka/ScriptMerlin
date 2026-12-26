@@ -146,25 +146,23 @@ namespace sme
 
 	// std::isspace зависит от локали приложения: в UTF-8 на macOS для него пробелы и байты 0x85 и 0xA0,
 	// а на них кончаются русские «х» и «Р».
-	bool isSpace(char c) {
-		return c == ' ' || (c >= '\t' && c <= '\r');
-	}
+	constexpr std::string_view spaces = " \t\n\v\f\r";
 
 	bool startsWithWord(const std::string& text, const char* word) {
 		const size_t n = std::char_traits<char>::length(word);
 		if (text.compare(0, n, word) != 0) {
 			return false;
 		}
-		return text.size() == n || isSpace(text[n]);
+		return text.size() == n || spaces.find(text[n]) != std::string_view::npos;
 	}
 
 	std::string trim(std::string text) {
 		size_t begin = 0;
-		while (begin < text.size() && isSpace(text[begin])) {
+		while (begin < text.size() && spaces.find(text[begin]) != std::string_view::npos) {
 			++begin;
 		}
 		size_t end = text.size();
-		while (end > begin && isSpace(text[end - 1])) {
+		while (end > begin && spaces.find(text[end - 1]) != std::string_view::npos) {
 			--end;
 		}
 		return text.substr(begin, end - begin);
@@ -215,11 +213,6 @@ namespace sme
 		
 		error::Result<SourceUnit> Finish() const {
 			return {SourceUnit{_out, _literals, _sources}, _error};
-		}
-
-		void EndLine() {
-			_out.push_back('\n');
-			++_line;
 		}
 
 		void AddError(error::Code code, std::string message, const std::string& source, int line = 0) {
@@ -286,10 +279,12 @@ namespace sme
 					auto expanded = Expand(line, 0, name, lineNo);
 					if (!expanded) continue;
 					_out += *expanded;
-					EndLine();
+					_out.push_back('\n');
+					++_line;
 					continue;
 				}
-				EndLine();
+				_out.push_back('\n');
+				++_line;
 				if (startsWithWord(line, "#include")) {
 					if (_current.empty()) {
 						AddError(error::Code::PREPROCESSING_INCLUDE_NOT_AVAILABLE,
@@ -465,13 +460,17 @@ namespace sme
 				const bool negate = startsWithWord(line, "#ifndef");
 				if (Defined(trim(line.substr(negate ? 7 : 6))) == negate) take = false;
 				do {
-					EndLine();
+					_out.push_back('\n');
+					++_line;
 					if (!std::getline(stream, line)) return false;
 					++lineNo;
 					line = trim(line);
 				} while (line.empty());
 			}
-			if (!take) EndLine();
+			if (!take) {
+				_out.push_back('\n');
+				++_line;
+			}
 			return take;
 		}
 		
