@@ -41,11 +41,11 @@ const std::string* text = fastReg(frame, ins.b).AsStringData();
 
 Такие же места:
 
-- [sme_machine.cpp](../src/sme_machine.cpp): `Equals` [151](../src/sme_machine.cpp#L151-L165), `Return` [1048](../src/sme_machine.cpp#L1048), `GetIndex` [1073](../src/sme_machine.cpp#L1073-L1074), `SetIndex` [1093](../src/sme_machine.cpp#L1093-L1099), `GetChar` [1236](../src/sme_machine.cpp#L1236-L1242);
+- [sme_machine.cpp](../src/sme_machine.cpp): `Equals` [151](../src/sme_machine.cpp#L151-L165), `Return` [1061](../src/sme_machine.cpp#L1061), `GetIndex` [1086](../src/sme_machine.cpp#L1086-L1087), `SetIndex` [1106](../src/sme_machine.cpp#L1106-L1112), `GetChar` [1249](../src/sme_machine.cpp#L1249-L1255);
 - проверка на истинность: [sme_state.cpp:103](../src/sme_state.cpp#L103);
-- длина: [sme_value.cpp:260](../src/sme_value.cpp#L260), [smelib_default.cpp:115](../src/smelib_default.cpp#L115).
+- длина: [sme_value.cpp:265](../src/sme_value.cpp#L265), [smelib_default.cpp:115](../src/smelib_default.cpp#L115).
 
-`Move` ([776](../src/sme_machine.cpp#L776)) и `StoreGlobal` ([804](../src/sme_machine.cpp#L804)) уже переделаны: они сначала смотрят на значение, а целое число пишут без копирования.
+`Move` ([789](../src/sme_machine.cpp#L789)) и `StoreGlobal` ([817](../src/sme_machine.cpp#L817)) уже переделаны: они сначала смотрят на значение, а целое число пишут без копирования.
 
 ### Шаг 2. Дописывать строку на месте
 
@@ -65,13 +65,13 @@ if (auto* text = std::get_if<std::string>(&regs[ins.a]); text && ins.op == Op::A
 
 Вызов функции: 54 → 33 нс. Рекурсия: 73 → 53 нс.
 
-Каждый вызов выделяет новый вектор регистров ([sme_machine.cpp:1034](../src/sme_machine.cpp#L1034)). Освободившиеся векторы можно складывать в список в `State` и брать оттуда.
+Каждый вызов выделяет новый вектор регистров ([sme_machine.cpp:1047](../src/sme_machine.cpp#L1047)). Освободившиеся векторы можно складывать в список в `State` и брать оттуда.
 
 ### Шаг 4. Держать кадр и код в локальных переменных
 
 Простой цикл: 17 → 10 нс. Смешанная нагрузка: 1577 → 1363 нс.
 
-На каждой инструкции `Execute` заново находит верхний вызов, кадр, функцию и код ([sme_machine.cpp:749](../src/sme_machine.cpp#L749-L760)). Их достаточно обновлять при входе в функцию и выходе из неё. Целые числа выгодно писать без общего присваивания `variant`:
+На каждой инструкции `Execute` заново находит верхний вызов, кадр, функцию и код ([sme_machine.cpp:762](../src/sme_machine.cpp#L762-L773)). Их достаточно обновлять при входе в функцию и выходе из неё. Целые числа выгодно писать без общего присваивания `variant`:
 
 ```cpp
 if (int* stored = std::get_if<int>(&slot)) *stored = number;
@@ -109,8 +109,8 @@ else slot.emplace<int>(number);
 
 Это найдено по чтению кода и не измерялось.
 
-- **Поиск по имени перебором.** Так работают `Engine::Call` ([286](../src/sme_engine.cpp#L286)), `FindFunction` ([349](../src/sme_engine.cpp#L349)), `FindGlobal` ([359](../src/sme_engine.cpp#L359)) и вызов функции, неизвестной при загрузке ([sme_machine.cpp:1307](../src/sme_machine.cpp#L1307)). Словарь «имя, индекс» уберёт рост времени с числом функций. Пока его нет, в частых вызовах из игры лучше один раз взять `FindFunction` и дальше звать `CallIndex`.
-- **Глобальные строки.** `LoadGlobal` копирует строку при каждом чтении ([sme_machine.cpp:801](../src/sme_machine.cpp#L801)). Неизменяемый общий буфер с копированием при записи убрал бы и эти копии, и те, которыми исправлена [ошибка 2.4](1-errors.md#24-после-взятия-ссылки-копии-строки-меняются-вместе-с-оригиналом), но это уже переделка `Value`.
+- **Поиск по имени перебором.** Так работают `Engine::Call` ([291](../src/sme_engine.cpp#L291)), `FindFunction` ([354](../src/sme_engine.cpp#L354)), `FindGlobal` ([364](../src/sme_engine.cpp#L364)) и вызов функции, неизвестной при загрузке ([sme_machine.cpp:1320](../src/sme_machine.cpp#L1320)). Словарь «имя, индекс» уберёт рост времени с числом функций. Пока его нет, в частых вызовах из игры лучше один раз взять `FindFunction` и дальше звать `CallIndex`.
+- **Глобальные строки.** `LoadGlobal` копирует строку при каждом чтении ([sme_machine.cpp:814](../src/sme_machine.cpp#L814)). Неизменяемый общий буфер с копированием при записи убрал бы и эти копии, и те, которыми исправлена [ошибка 2.4](1-errors.md#24-после-взятия-ссылки-копии-строки-меняются-вместе-с-оригиналом), но это уже переделка `Value`.
 
 ## Сколько стоят исправления ошибок
 
@@ -130,4 +130,4 @@ else slot.emplace<int>(number);
 
 ## Перфоманс-тест не заметит замедления
 
-`WorkloadSpeed` падает, только если вызов длится дольше секунды ([test_engine.cpp:3423](../tests/test_engine.cpp#L3423)). В Release он занимает 1,6 мс, поэтому тест пропустит замедление в 600 раз. Разумные пороги: 10 мс для Release и 300 мс для Debug, где сейчас 41 мс.
+`WorkloadSpeed` падает, только если вызов длится дольше секунды ([test_engine.cpp:3497](../tests/test_engine.cpp#L3497)). В Release он занимает 1,6 мс, поэтому тест пропустит замедление в 600 раз. Разумные пороги: 10 мс для Release и 300 мс для Debug, где сейчас 41 мс.

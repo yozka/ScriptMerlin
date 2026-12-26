@@ -65,102 +65,107 @@ namespace sme
 	}
 
 
-	void Engine::RegisterFn(std::string name, NativeFn function)
+	error::Error::Opt Engine::RegisterFn(std::string name, NativeFn function)
 	{
 		if (!function) {
 			SME_ASSERT_FAIL("native '" + name + "' is empty");
-			return;
+			return error::Error(error::Code::ENGINE_NATIVE_EMPTY, "native '" + name + "' is empty");
 		}
 		if (std::find(_state->nativeNames.begin(), _state->nativeNames.end(), name) != _state->nativeNames.end()) {
 			SME_ASSERT_FAIL("native '" + name + "' is already registered");
-			return;
+			return error::Error(error::Code::ENGINE_NATIVE_ALREADY_REGISTERED, "native '" + name + "' is already registered");
 		}
 		_state->nativeNames.push_back(std::move(name));
 		_state->natives.push_back(std::move(function));
+		return std::nullopt;
 	}
 
 
-	void Engine::Bind(std::string name, std::shared_ptr<IScriptObject> object) {
+	error::Error::Opt Engine::Bind(std::string name, std::shared_ptr<IScriptObject> object) {
 		if (!object) {
 			SME_ASSERT_FAIL("bind expects an object");
-			return;
+			return error::Error(error::Code::ENGINE_BIND_EXPECTS_OBJECT, "bind expects an object");
 		}
 		if (_state->constants.contains(name)) {
 			SME_ASSERT_FAIL("global '" + name + "' conflicts with a constant");
-			return;
+			return error::Error(error::Code::ENGINE_GLOBAL_CONFLICTS_WITH_CONSTANT, "global '" + name + "' conflicts with a constant");
 		}
 		for (const Chunk& chunk : _state->functions) {
 			if (chunk.name == name) {
 				SME_ASSERT_FAIL("global '" + name + "' shadows function '" + name + "'");
-				return;
+				return error::Error(error::Code::ENGINE_GLOBAL_SHADOWS_FUNCTION, "global '" + name + "' shadows function '" + name + "'");
 			}
 		}
 		Value value(std::move(object));
 		for (Global& global : _state->globals) {
 			if (global.name == name) {
 				global.value = std::move(value);
-				return;
+				return std::nullopt;
 			}
 		}
 		_state->globals.push_back(Global{std::move(name), std::move(value)});
+		return std::nullopt;
 	}
 
-	void Engine::SetGlobal(std::string name, Value value) {
+	error::Error::Opt Engine::SetGlobal(std::string name, Value value) {
 		if (_state->constants.contains(name)) {
 			SME_ASSERT_FAIL("global '" + name + "' conflicts with a constant");
-			return;
+			return error::Error(error::Code::ENGINE_GLOBAL_CONFLICTS_WITH_CONSTANT, "global '" + name + "' conflicts with a constant");
 		}
 		for (const Chunk& chunk : _state->functions) {
 			if (chunk.name == name) {
 				SME_ASSERT_FAIL("global '" + name + "' shadows function '" + name + "'");
-				return;
+				return error::Error(error::Code::ENGINE_GLOBAL_SHADOWS_FUNCTION, "global '" + name + "' shadows function '" + name + "'");
 			}
 		}
 		for (Global& global : _state->globals) {
 			if (global.name == name) {
 				global.value = std::move(value);
-				return;
+				return std::nullopt;
 			}
 		}
 		_state->globals.push_back(Global{std::move(name), std::move(value)});
+		return std::nullopt;
 	}
 
-	void Engine::SetConstant(std::string name, Value value) {
+	error::Error::Opt Engine::SetConstant(std::string name, Value value) {
 		if (!_state->functions.empty()) {
 			SME_ASSERT_FAIL("constants must be registered before loading scripts");
-			return;
+			return error::Error(error::Code::ENGINE_CONSTANT_AFTER_LOAD, "constants must be registered before loading scripts");
 		}
 		if (std::any_of(_state->globals.begin(), _state->globals.end(), [&](const Global& global) {
 			return global.name == name;
 		})) {
 			SME_ASSERT_FAIL("constant '" + name + "' conflicts with a global");
-			return;
+			return error::Error(error::Code::ENGINE_CONSTANT_CONFLICTS_WITH_GLOBAL, "constant '" + name + "' conflicts with a global");
 		}
 
 		if (!value.IsNull() && !value.IsInteger() && !value.IsFloat() &&
 			!value.IsBool() && !value.IsString() && !value.IsPointer()) {
 			SME_ASSERT_FAIL("constant '" + name + "' must be a scalar value");
-			return;
+			return error::Error(error::Code::ENGINE_CONSTANT_NOT_SCALAR, "constant '" + name + "' must be a scalar value");
 		}
 		_state->constants[std::move(name)] = std::move(value);
+		return std::nullopt;
 	}
 
-	void Engine::RegisterInteger(std::string name, const int value) {
-		SetConstant(std::move(name), Value::Integer(value));
+	error::Error::Opt Engine::RegisterInteger(std::string name, const int value) {
+		return SetConstant(std::move(name), Value::Integer(value));
 	}
 
-	void Engine::RegisterString(std::string name, std::string value) {
-		SetConstant(std::move(name), Value::String(std::move(value)));
+	error::Error::Opt Engine::RegisterString(std::string name, std::string value) {
+		return SetConstant(std::move(name), Value::String(std::move(value)));
 	}
 
 
-	void Engine::RegisterFactory(std::string name, FactoryFn factory)
+	error::Error::Opt Engine::RegisterFactory(std::string name, FactoryFn factory)
 	{
 		if (!factory) {
 			SME_ASSERT_FAIL("factory '" + name + "' is empty");
-			return;
+			return error::Error(error::Code::ENGINE_FACTORY_EMPTY, "factory '" + name + "' is empty");
 		}
 		_state->factories[std::move(name)] = std::move(factory);
+		return std::nullopt;
 	}
 
 	// Повторный load не сбрасывает уже созданные глобалы: addGlobal выходит,

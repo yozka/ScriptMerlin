@@ -17,6 +17,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <iomanip>
 #include <iostream>
 #include <limits>
@@ -2109,6 +2110,20 @@ std::string place(const sme::error::Error::Opt& error) {
     return error->Location().source + ":" + std::to_string(error->Location().line);
 }
 
+// Ошибка в коде приложения: в Release метод её возвращает, а в Debug раньше срабатывает ассерт.
+void expectMisuse(const std::function<sme::error::Error::Opt()>& call, sme::error::Code code, const std::string& message) {
+#if SME_TEST_ASSERTS_ENABLED
+    (void)code;
+    EXPECT_DEATH((void)call(), message);
+#else
+    const auto error = call();
+    ASSERT_TRUE(error) << message;
+    EXPECT_EQ(error->Code(), code) << message;
+    EXPECT_EQ(error->Message(), message);
+    EXPECT_EQ(error->Location().line, 0) << message;
+#endif
+}
+
 // Весь стек одной строкой: "main.gs:4 main, inc.gs:2 half".
 std::string stackText(const sme::error::Error::Opt& error) {
     std::string text;
@@ -2156,6 +2171,8 @@ TEST(Cast, UsualFormatsStillWork)
     EXPECT_EQ(evaluate(R"gs(return (int "%x")"ff" + (int "id=%d")"id=42" + (int "%2d")"123" + (int "%c")"A";)gs"), "374");
     // У строки формат не используется.
     EXPECT_EQ(evaluate(R"gs(return (str "%s")"text";)gs"), "text");
+    // Результат обрезается до 126 символов, даже если до числа дело не дошло.
+    EXPECT_EQ(evaluate("return (str \"" + std::string(200, 'x') + "%.1f\")1.5;"), std::string(126, 'x'));
 }
 
 TEST(Cast, IntAndFloatWorkAsFunctions)
@@ -2797,6 +2814,63 @@ TEST(ErrorLocation, RecursionLimitHasLine)
     EXPECT_EQ(result.error->Location().line, 2);
     ASSERT_FALSE(result.error->Stack().empty());
     EXPECT_EQ(result.error->Stack().front().line, 3);
+}
+
+TEST(Registration, SuccessReturnsNoError)
+{
+    sme::Engine engine;
+    EXPECT_FALSE(engine.RegisterFn("three", [](sme::Engine&, sme::Arguments) { return sme::Value::Integer(3); }));
+    EXPECT_FALSE(engine.RegisterFactory("Item", makeTStruct));
+    EXPECT_FALSE(engine.SetConstant("RATIO", sme::Value::Float(0.5f)));
+    EXPECT_FALSE(engine.RegisterString("NAME", "abc"));
+    EXPECT_FALSE(engine.SetGlobal("level", sme::Value::Integer(1)));
+    EXPECT_FALSE(engine.Bind("item", makeTStruct(engine, {})));
+    // Константа и глобал с тем же именем — не ошибка: новое значение заменяет прежнее.
+    EXPECT_FALSE(engine.RegisterInteger("SIZE", 1));
+    EXPECT_FALSE(engine.RegisterInteger("SIZE", 5));
+    EXPECT_FALSE(engine.SetGlobal("level", sme::Value::Integer(2)));
+    ASSERT_FALSE(engine.LoadSource("func main() { return [three(), RATIO, NAME, SIZE, level]; }"));
+    EXPECT_EQ(callValue(engine, "main").CastString(), "[3, 0.5, abc, 5, 2]");
+    EXPECT_FALSE(engine.SetGlobal("level", sme::Value::Integer(4)));
+    EXPECT_EQ(callValue(engine, "main").CastString(), "[3, 0.5, abc, 5, 4]");
+}
+
+TEST(Registration, MistakeIsReturnedAndChangesNothing)
+{
+    using sme::error::Code;
+    sme::Engine engine;
+    const auto object = makeTStruct(engine, {});
+    const auto returning = [](int number) {
+        return [number](sme::Engine&, sme::Arguments) { return sme::Value::Integer(number); };
+    };
+    ASSERT_FALSE(engine.RegisterFn("f", returning(1)));
+    ASSERT_FALSE(engine.RegisterInteger("SIZE", 5));
+    ASSERT_FALSE(engine.SetGlobal("level", sme::Value::Integer(7)));
+
+    expectMisuse([&] { return engine.RegisterFn("g", {}); }, Code::ENGINE_NATIVE_EMPTY, "native 'g' is empty");
+    expectMisuse([&] { return engine.RegisterFn("f", returning(2)); },
+        Code::ENGINE_NATIVE_ALREADY_REGISTERED, "native 'f' is already registered");
+    expectMisuse([&] { return engine.RegisterFactory("Item", {}); }, Code::ENGINE_FACTORY_EMPTY, "factory 'Item' is empty");
+    expectMisuse([&] { return engine.Bind("item", nullptr); }, Code::ENGINE_BIND_EXPECTS_OBJECT, "bind expects an object");
+    expectMisuse([&] { return engine.Bind("SIZE", object); },
+        Code::ENGINE_GLOBAL_CONFLICTS_WITH_CONSTANT, "global 'SIZE' conflicts with a constant");
+    expectMisuse([&] { return engine.SetGlobal("SIZE", sme::Value::Integer(1)); },
+        Code::ENGINE_GLOBAL_CONFLICTS_WITH_CONSTANT, "global 'SIZE' conflicts with a constant");
+    expectMisuse([&] { return engine.SetConstant("level", sme::Value::Integer(1)); },
+        Code::ENGINE_CONSTANT_CONFLICTS_WITH_GLOBAL, "constant 'level' conflicts with a global");
+    expectMisuse([&] { return engine.SetConstant("LIST", sme::Value::Table({})); },
+        Code::ENGINE_CONSTANT_NOT_SCALAR, "constant 'LIST' must be a scalar value");
+
+    ASSERT_FALSE(engine.LoadSource("func main() { return [f(), SIZE, level, g(), LIST]; }"));
+    expectMisuse([&] { return engine.Bind("main", object); },
+        Code::ENGINE_GLOBAL_SHADOWS_FUNCTION, "global 'main' shadows function 'main'");
+    expectMisuse([&] { return engine.SetGlobal("main", sme::Value::Integer(1)); },
+        Code::ENGINE_GLOBAL_SHADOWS_FUNCTION, "global 'main' shadows function 'main'");
+    expectMisuse([&] { return engine.RegisterInteger("SIZE", 6); },
+        Code::ENGINE_CONSTANT_AFTER_LOAD, "constants must be registered before loading scripts");
+    expectMisuse([&] { return engine.RegisterString("LATE", "x"); },
+        Code::ENGINE_CONSTANT_AFTER_LOAD, "constants must be registered before loading scripts");
+    EXPECT_EQ(callValue(engine, "main").CastString(), "[1, 5, 7, 0, null]");
 }
 
 TEST(DefaultLibrary, LenRejectsOtherTypes)

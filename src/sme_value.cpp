@@ -1,8 +1,8 @@
 #include "sme/sme_value.h"
 #include "sme_assert.h"
-#include "sme_number.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <utility>
 
 namespace sme
@@ -18,7 +18,12 @@ namespace sme
 				return "null";
 			}
 			if (const auto* integer = std::get_if<int>(&value)) return std::to_string(*integer);
-			if (const auto* real = std::get_if<float>(&value)) return FloatText(*real);
+			if (const auto* real = std::get_if<float>(&value)) {
+				char buffer[32];
+				const int size = std::snprintf(buffer, sizeof buffer, "%g", static_cast<double>(*real));
+				std::replace(buffer, buffer + size, ',', '.'); // в локали приложения может быть запятая
+				return buffer;
+			}
 			if (const auto* boolean = std::get_if<bool>(&value)) return *boolean ? "true" : "false";
 			if (const auto* text = std::get_if<std::string>(&value)) return *text;
 			if (const auto* text = std::get_if<SharedString>(&value)) return *text ? **text : "invalid";

@@ -2,7 +2,6 @@
 
 #include "sme_assert.h"
 #include "sme_limits.h"
-#include "sme_number.h"
 #include "sme/sme_error.h"
 
 // Интерпретатор. execute крутит верхний кадр верхнего RunState, пока
@@ -11,6 +10,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <sstream>
 #include <cstdint>
 #include <limits>
@@ -659,9 +659,10 @@ Value Machine::Cast(uint16_t kind, const Value& value, std::string format) {
             return Value::String(buffer);
         }
         const int size = std::snprintf(buffer, sizeof buffer, format.c_str(), real ? static_cast<double>(*real) : static_cast<double>(whole));
-        std::string content = buffer;
-        RestorePoint(content, expected.before, static_cast<size_t>(size) - expected.after);
-        return Value::String(std::move(content));
+        // В локали приложения может быть запятая вместо точки. Запятые вокруг числа — из формата, они остаются.
+        const size_t end = std::min(static_cast<size_t>(size) - expected.after, sizeof buffer);
+        if (expected.before < end) std::replace(buffer + expected.before, buffer + end, ',', '.');
+        return Value::String(buffer);
     }
 
     if (text) {
@@ -669,7 +670,19 @@ Value Machine::Cast(uint16_t kind, const Value& value, std::string format) {
         const NumberFormat expected = checkFormat(format, true).number;
         if (expected == NumberFormat::Unsupported) return unsupported();
         if (expected == NumberFormat::Float) {
-            const float parsed = ScanFloat(*text, format);
+            // Если в локали приложения запятая, scanf не узнаёт точку. Тогда точка и запятая меняются местами
+            // и в тексте, и в формате: число читается с точкой, а знаки вокруг него по-прежнему совпадают.
+            std::string input = *text;
+            if (std::strtof(",5", nullptr) != 0.f) {
+                for (std::string* part : {&input, &format}) {
+                    for (char& letter : *part) {
+                        if (letter == '.') letter = ',';
+                        else if (letter == ',') letter = '.';
+                    }
+                }
+            }
+            float parsed = 0.f;
+            std::sscanf(input.c_str(), format.c_str(), &parsed);
             return kind == 0 ? Value::Integer(NarrowInt(parsed)) : Value::Float(parsed);
         }
         int parsed = 0;

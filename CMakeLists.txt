@@ -72,7 +72,6 @@ set(mln_sources
     ${CMAKE_CURRENT_SOURCE_DIR}/src/sme_machine.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/sme_state.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/sme_limits.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/sme_number.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/sme_source_map.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/smelib_filesystem.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/smelib_default.cpp
@@ -82,7 +81,6 @@ set(mln_sources
     ${CMAKE_CURRENT_SOURCE_DIR}/src/sme_compiler.h
     ${CMAKE_CURRENT_SOURCE_DIR}/src/sme_lexer.h
     ${CMAKE_CURRENT_SOURCE_DIR}/src/sme_limits.h
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/sme_number.h
     ${CMAKE_CURRENT_SOURCE_DIR}/src/sme_source_map.h
     ${CMAKE_CURRENT_SOURCE_DIR}/src/sme_machine.h
     ${CMAKE_CURRENT_SOURCE_DIR}/src/sme_parser.h

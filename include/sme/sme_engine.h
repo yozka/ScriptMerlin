@@ -60,19 +60,23 @@ namespace sme
 		void SetMaxSteps(size_t steps);
 		
 	public:
+		// Методы регистрации возвращают ошибку, если имя занято или значение не подходит. В движке
+		// тогда ничего не меняется. Ошибка сделана в коде приложения, а не в скрипте, поэтому
+		// в Debug на ней ещё и срабатывает ассерт.
+
 		// Натив виден скрипту как обычная функция. Повторное имя — ошибка.
-		void RegisterFn(std::string name, NativeFn function);
+		error::Error::Opt RegisterFn(std::string name, NativeFn function);
 		
 		// newobj<Имя>(...) в скрипте ищет фабрику, зарегистрированную здесь.
-		void RegisterFactory(std::string name, FactoryFn factory);
+		error::Error::Opt RegisterFactory(std::string name, FactoryFn factory);
 		
 		// Глобал с этим именем начинает указывать на объект хоста.
-		void Bind(std::string name, std::shared_ptr<IScriptObject> object);
-		void SetGlobal(std::string name, Value value);
+		error::Error::Opt Bind(std::string name, std::shared_ptr<IScriptObject> object);
+		error::Error::Opt SetGlobal(std::string name, Value value);
 		// Scalar constants are compiled into scripts; register them before Load / LoadSource.
-		void SetConstant(std::string name, Value value);
-		void RegisterInteger(std::string name, int value);
-		void RegisterString(std::string name, std::string value);
+		error::Error::Opt SetConstant(std::string name, Value value);
+		error::Error::Opt RegisterInteger(std::string name, int value);
+		error::Error::Opt RegisterString(std::string name, std::string value);
 		
 		
 	public:
